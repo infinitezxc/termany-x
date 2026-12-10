@@ -16,6 +16,7 @@ import {
   remoteListSession,
   remoteRead,
   remoteRename,
+  remoteMoveFile,
   remoteSh,
   remoteStream,
   remoteWrite,
@@ -415,6 +416,29 @@ test(
     assert.ok(cjk && cjk.preview.length > 0 && !cjk.preview.includes("�"), cjk?.preview);
   }),
 );
+
+test("moving an SSH file preserves its name and refuses conflicting destinations", withFakeSsh(async (root) => {
+  const dir = path.join(root, "target ' folder");
+  mkdirSync(dir);
+  const name = "-report $(test).bin";
+  const source = path.join(root, name);
+  const target = path.join(dir, name);
+  const bytes = Buffer.from([0, 255, 13, 10]);
+  writeFileSync(source, bytes);
+  await remoteMoveFile([], source, dir);
+  assert.equal(existsSync(source), false);
+  assert.deepEqual(readFileSync(target), bytes);
+
+  writeFileSync(source, "keep this");
+  await assert.rejects(remoteMoveFile([], source, dir), /already exists/);
+  assert.deepEqual(readFileSync(target), bytes);
+  rmSync(target);
+  symlinkSync("missing", target);
+  await assert.rejects(remoteMoveFile([], source, dir), /already exists/);
+  await assert.rejects(remoteMoveFile([], source, path.join(root, "missing")), /not a directory/);
+  await assert.rejects(remoteMoveFile([], dir, root), /not a file/);
+  assert.equal(readFileSync(source, "utf8"), "keep this");
+}));
 
 test("folder uploads preserve binary bytes and quote destination names", withFakeSsh(async (root) => {
   const dir = path.join(root, "folder ' $name");

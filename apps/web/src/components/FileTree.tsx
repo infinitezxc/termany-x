@@ -13,6 +13,9 @@ import { parseMarkdownTable } from "../markdownTable";
 import { MarkdownMinimap, srcRange } from "../markdownMinimap";
 import { sharedGitDiffWorker } from "../gitDiffWorkerClient";
 import { useI18n } from "../i18n";
+import { flushSync } from "react-dom";
+import { drafts, emptyFileTreeState, moveCachedFile, movedTabs, putDraft, stateCache, takeDraft, type DirState, type FsEntry, type Selected } from "../fileTreeCache";
+import { moveViewerFile, saveViewerFile } from "../viewerFileOperations";
 import { useFileDrag } from "../fileDrag";
 import { extractDroppedPaths, subscribeDesktopFileDrops } from "../terminal/desktopFileDrop";
 import { openLocalPathsInSession } from "../terminal/openLocalPath";
@@ -462,20 +465,6 @@ function MarkdownPreview({ content, baseDir, remote, gitBase }: {
   );
 }
 
-interface FsEntry {
-  name: string;
-  isDir: boolean;
-  size: number;
-  mtimeMs: number;
-}
-
-/** A directory's fetched children, keyed by its own absolute path. */
-interface DirState {
-  status: "loading" | "loaded" | "error";
-  entries?: FsEntry[];
-  error?: string;
-}
-
 function formatSize(bytes: number, isDir: boolean): string {
   if (isDir) return "—";
   if (bytes < 1024) return `${bytes} B`;
@@ -820,20 +809,13 @@ function FileEntryMenu({
   );
 }
 
-interface Selected {
-  path: string;
-  status: "loading" | "text" | "binary" | "error";
-  content?: string;
-  truncated?: boolean;
-  error?: string;
-  /** Modified time as of the read — local files only; how a change on disk is spotted. */
-  mtimeMs?: number;
-  /** When this copy was read; a new value pushes it into the open editor. */
-  loadedAt?: number;
-}
+/** Source-vs-rendered mode per file, by stateCache key + path — see FilePreview. */
+const viewModes = new Map<string, boolean>();
+
+let nextTabId = 0;
 
 /** Read an open file for its tab. Never rejects — a failure is an error tab. */
-async function readFile(path: string, remote?: string): Promise<Selected> {
+async function readFile(path: string, remote?: string): Promise<Omit<Selected, "tabId">> {
   try {
     const res = await fetch(fsUrl("read", { path }, remote));
     const body = await res.json();
@@ -909,7 +891,7 @@ function FileTabStrip({
             role="tab"
             aria-selected={tab.path === activePath}
             className={`file-preview-tab ${tab.path === activePath ? "active" : ""} ${dirty ? "dirty" : ""} ${confirming ? "confirming" : ""}`}
-            title={`${tab.path} — drag to copy saved file`}
+            title={tab.path}
             data-drag-file={tab.path}
             onClick={() => onActivate(tab.path)}
             onAuxClick={(e) => {
@@ -1086,19 +1068,21 @@ function FilePreview({
 
   const save = useCallback((path: string, text: string) => {
     setSaveError(null);
-    fetch(`${apiUrl()}/api/fs/write`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path, content: text, session: remote }),
-    })
-      .then(async (res) => {
-        if (!res.ok) throw new Error(((await res.json().catch(() => null)) as { error?: string } | null)?.error || `HTTP ${res.status}`);
-        // Typing that landed while the save was in flight is still unsaved.
-        if (editorView()?.state.doc.toString() === text) setDirty(false);
-        onSaved();
-      })
-      .catch((e) => setSaveError(e instanceof Error ? e.message : String(e)));
-  }, [remote, setDirty, onSaved]);
+    const write = async (destination: string) => {
+      const res = await fetch(`${apiUrl()}/api/fs/write`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: destination, content: text, session: remote }),
+      });
+      if (!res.ok) throw new Error(((await res.json().catch(() => null)) as { error?: string } | null)?.error || `HTTP ${res.status}`);
+    };
+    const saved = remote ? saveViewerFile(draftKey, path, write) : write(path).then(() => path);
+    saved.then((writtenPath) => {
+      // Typing that landed while the save was in flight is still unsaved.
+      if (editorView()?.state.doc.toString() === text) onDirtyChange(writtenPath, false);
+      onSaved();
+    }).catch((e) => setSaveError(e instanceof Error ? e.message : String(e)));
+  }, [remote, draftKey, onDirtyChange, onSaved]);
 
   const header = (
     <div className="file-tree-head">
@@ -1272,64 +1256,7 @@ function FilePreview({
   );
 }
 
-interface FileTreeState {
-  root: string | null;
-  rootError: string | null;
-  dirs: Record<string, DirState>;
-  expanded: Set<string>;
-  collapsedFrom: Set<string> | null;
-  /** Open files, in tab order. */
-  tabs: Selected[];
-  activePath: string | null;
-  /** Last cwd resolved from the session — see `lastKnownCwd` below. */
-  lastCwd: string | null;
-}
-
-function emptyFileTreeState(): FileTreeState {
-  return { root: null, rootError: null, dirs: {}, expanded: new Set(), collapsedFrom: null, tabs: [], activePath: null, lastCwd: null };
-}
-
-/**
- * Maximizing a not-yet-split pane (Wave-style magnify, from the pane header)
- * makes SplitView swap which component sits at that tree slot (a bare
- * `<PaneSlot solo>` instead of `<SplitTree>`'s), which forces React to
- * unmount and remount everything under it — including this component.
- * Ordinary useState would lose the tree/preview right when they'd just been
- * set. Stash it here instead, keyed by session id (the same trick the
- * terminal session registry uses for the same reason), so a remount just
- * re-hydrates instead of starting over.
- *
- * An entry existing is also how a remount is told apart from a fresh entry
- * into files view: the pane drops its own entry on the way out to the
- * terminal (see the unmount effect), so a cached root means "carry on where
- * we left off" and no entry means "resolve the root from the live cwd".
- */
-const stateCache = new Map<string, FileTreeState>();
-
-/**
- * Unsaved editors whose editor has gone away, by stateCache key and then
- * file path — see FilePreview. Kept apart from stateCache because leaving
- * files view forgets that one, and must not forget unsaved edits with it.
- */
-const drafts = new Map<string, Map<string, EditorSnapshot>>();
-
-/** Source-vs-rendered mode per file, by stateCache key + path — see FilePreview. */
-const viewModes = new Map<string, boolean>();
-
-function putDraft(key: string, path: string, snapshot: EditorSnapshot) {
-  let byPath = drafts.get(key);
-  if (!byPath) drafts.set(key, (byPath = new Map()));
-  byPath.set(path, snapshot);
-}
-
-/** Remove and return the draft for `path`, if any. */
-function takeDraft(key: string, path: string): EditorSnapshot | undefined {
-  const byPath = drafts.get(key);
-  const snapshot = byPath?.get(path);
-  byPath?.delete(path);
-  if (byPath && !byPath.size) drafts.delete(key);
-  return snapshot;
-}
+const mountedMoveListeners = new Map<string, (source: string, destination: string, dir: string) => void>();
 
 /**
  * A pane's alternative body: browse the filesystem rooted at `sessionId`'s
@@ -1512,7 +1439,7 @@ function FileTreeView({
         let nextTabs = cached?.tabs ?? [];
         let nextActive = cached?.activePath ?? null;
         if (selectedFile) {
-          if (!nextTabs.some((t) => t.path === selectedFile)) nextTabs = [...nextTabs, { path: selectedFile, status: "loading" }];
+          if (!nextTabs.some((t) => t.path === selectedFile)) nextTabs = [...nextTabs, { tabId: ++nextTabId, path: selectedFile, status: "loading" }];
           nextActive = selectedFile;
         }
         setRoot(body.path);
@@ -1670,7 +1597,7 @@ function FileTreeView({
       return;
     }
     const at = tabs.findIndex((t) => t.path === activePath) + 1 || tabs.length;
-    commitTabs([...tabs.slice(0, at), { path, status: "loading" }, ...tabs.slice(at)], path);
+    commitTabs([...tabs.slice(0, at), { tabId: ++nextTabId, path, status: "loading" }, ...tabs.slice(at)], path);
   };
 
   // Closing the active tab moves to its right-hand neighbour (else its left).
@@ -1706,10 +1633,10 @@ function FileTreeView({
     let live = true;
     // Swap in a tab's result in place — only if that tab is still open, and
     // still waiting (a close and reopen meanwhile starts its own fetch).
-    const land = (result: Selected) => {
+    const land = (result: Omit<Selected, "tabId">) => {
       if (!live) return;
       const update = (list: Selected[]) =>
-        list.map((t) => (t.path === result.path && t.status === "loading" ? result : t));
+        list.map((t) => (t.path === result.path && t.status === "loading" ? { ...result, tabId: t.tabId } : t));
       const cached = stateCache.get(cacheKey) ?? emptyFileTreeState();
       stateCache.set(cacheKey, { ...cached, tabs: update(cached.tabs) });
       setTabs(update);
@@ -1739,7 +1666,7 @@ function FileTreeView({
           if (t.path !== path || t.status === "loading") return t;
           // Nothing changed — keep the tab as is rather than re-render it.
           if (!force && t.status === result.status && t.content === result.content && t.mtimeMs === result.mtimeMs) return t;
-          return result;
+          return { ...result, tabId: t.tabId };
         });
       const cached = stateCache.get(cacheKey) ?? emptyFileTreeState();
       stateCache.set(cacheKey, { ...cached, tabs: update(cached.tabs) });
@@ -1762,7 +1689,40 @@ function FileTreeView({
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [creating, setCreating] = useState<Creating | null>(null);
   const [opError, setOpError] = useState<string | null>(null);
-  const fileDrag = useFileDrag(remote);
+  useLayoutEffect(() => {
+    const onMoved = (source: string, destination: string, dir: string) => {
+      setTabs((open) => movedTabs(open, source, destination));
+      setActivePath((active) => active === source ? destination : active);
+      setDirtyPaths((paths) => {
+        if (!paths.has(source)) return paths;
+        const next = new Set(paths);
+        next.delete(source);
+        return next.add(destination);
+      });
+      setExpanded((open) => new Set(open).add(dir));
+      loadDir(source.slice(0, source.lastIndexOf("/")) || "/");
+      loadDir(dir);
+      refreshGit();
+    };
+    mountedMoveListeners.set(cacheKey, onMoved);
+    return () => { mountedMoveListeners.delete(cacheKey); };
+  }, [cacheKey, loadDir, refreshGit]);
+
+  const fileDrag = useFileDrag(remote, async (file, dir) => {
+    setOpError(null);
+    try {
+      await moveViewerFile(cacheKey, file, dir,
+        (source, folder) => fsPost("move", { session: remote, path: source, dir: folder }),
+        (source, destination) => {
+          moveCachedFile(cacheKey, source, destination);
+          // The original viewer may be gone. Publish to the current one and
+          // commit the new editor path before the next Save can be dispatched.
+          flushSync(() => mountedMoveListeners.get(cacheKey)?.(source, destination, dir));
+        });
+    } catch (error) {
+      setOpError(`Move failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  });
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
   const uploadStatusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
@@ -1866,7 +1826,7 @@ function FileTreeView({
     // close with a delete.
     if (tabs.some((t) => isWithin(t.path, oldPath))) {
       const nextTabs = tabs.flatMap((t): Selected[] =>
-        !isWithin(t.path, oldPath) ? [t] : newPath ? [{ path: move(t.path)!, status: "loading" }] : [],
+        !isWithin(t.path, oldPath) ? [t] : newPath ? [{ tabId: t.tabId, path: move(t.path)!, status: "loading" }] : [],
       );
       tabs.forEach((t) => isWithin(t.path, oldPath) && markDirty(t.path, false));
       const nextActive =
@@ -1953,7 +1913,7 @@ function FileTreeView({
 
   const treeUi = (
     <>
-      <div className="file-tree-head">
+      <div className="file-tree-head" data-drop-folder={remote ? root : undefined}>
         <input
           {...textInputProps}
           className="file-tree-path file-tree-path-input"
@@ -2329,7 +2289,7 @@ function FileTreeView({
       )}
       {tabs.map((tab) => (
         <FilePreview
-          key={tab.path}
+          key={tab.tabId}
           paneId={sessionId}
           selected={tab}
           visible={tab.path === selected?.path && !treeOnly}

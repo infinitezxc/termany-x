@@ -358,6 +358,18 @@ export async function remoteRename(sshArgs: string[], file: string, newName: str
   await run(sshArgs, RENAME_SCRIPT, [file, newName], { maxBytes: 64 * 1024 });
 }
 
+/** Move a file into an existing folder, preserving its name. mv -n can
+ * succeed without moving anything, so verify the source disappeared. */
+export async function remoteMoveFile(sshArgs: string[], file: string, dir: string): Promise<void> {
+  const script =
+    '[ -f "$1" ] || { echo "source is not a file" >&2; exit 3; }; ' +
+    '[ -d "$2" ] || { echo "destination is not a directory" >&2; exit 3; }; ' +
+    't=$2/${1##*/}; if [ -e "$t" ] || [ -L "$t" ]; then echo "destination already exists" >&2; exit 3; fi; ' +
+    'mv -n -- "$1" "$2/" || exit 3; ' +
+    'if [ -e "$1" ] || [ -L "$1" ]; then echo "file was not moved" >&2; exit 3; fi';
+  await run(sshArgs, script, [file, dir], { maxBytes: 64 * 1024 });
+}
+
 export async function remoteCreate(
   sshArgs: string[],
   dir: string,

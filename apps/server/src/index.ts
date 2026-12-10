@@ -35,6 +35,7 @@ import {
   remoteCreate,
   remoteDelete,
   remoteRename,
+  remoteMoveFile,
   remoteWrite,
   remoteUpload,
   remoteWatch,
@@ -1649,6 +1650,19 @@ const http = createServer((req, res) => {
         json(200, { ok: true });
       })
       .catch(fail);
+    return;
+  }
+
+  if (req.method === "POST" && reqUrl.pathname === "/api/fs/move") {
+    readJson(req).then(async (body) => {
+      const remote = remoteFsFor(body?.session);
+      if (!remote) throw new Error("An active SSH session is required");
+      const { path: file, dir } = body;
+      if (typeof file !== "string" || !path.posix.isAbsolute(file) ||
+          typeof dir !== "string" || !path.posix.isAbsolute(dir)) throw new Error("Absolute remote paths are required");
+      await remoteMoveFile(remote.args, file, dir);
+      json(200, { ok: true });
+    }).catch(fail);
     return;
   }
 
