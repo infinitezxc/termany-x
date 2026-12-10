@@ -984,12 +984,10 @@ function FilePreview({
   const keepDraft = useCallback((snapshot: EditorSnapshot) => {
     if (isDirty(selected.path)) putDraft(draftKey, selected.path, snapshot);
   }, [draftKey, isDirty, selected.path]);
-  // Markdown opens straight into the editor — it's usually opened to be
-  // edited; the toolbar toggle still flips it to the rendered preview.
   // The last mode chosen for this file outlives the instance (page switch,
   // remount), so it comes back the way it was left.
   const modeKey = `${draftKey}\0${selected.path}`;
-  const [showSource, setShowSource] = useState(() => viewModes.get(modeKey) ?? isMarkdownPath(selected.path));
+  const [showSource, setShowSource] = useState(() => viewModes.get(modeKey) ?? false);
   useEffect(() => {
     viewModes.set(modeKey, showSource);
   }, [modeKey, showSource]);
