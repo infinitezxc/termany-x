@@ -553,6 +553,9 @@ function SplitTree({
   const resizeSplit = useStore((s) => s.resizeSplit);
   const containerRef = useRef<HTMLDivElement>(null);
 
+  const stopResize = useRef<(() => void) | null>(null);
+  useEffect(() => () => stopResize.current?.(), []);
+
   if (pane.kind === "leaf") {
     if (pane.id === ghostId) return <div className="pane-slot pane-slot-ghost" />;
     return (
@@ -570,7 +573,8 @@ function SplitTree({
   const horizontal = pane.dir === "row";
 
   // Drag the gutter between child `i` and child `i+1`, trading size between them.
-  const startDrag = (i: number, e: React.MouseEvent) => {
+  const startDrag = (i: number, e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !e.isPrimary) return;
     e.preventDefault();
     const container = containerRef.current;
     if (!container) return;
@@ -580,7 +584,25 @@ function SplitTree({
     const startPos = horizontal ? e.clientX : e.clientY;
     const base = [...sizes];
 
-    const onMove = (ev: MouseEvent) => {
+    stopResize.current?.();
+    const gutter = e.currentTarget;
+    const pointerId = e.pointerId;
+    gutter.setPointerCapture(pointerId);
+    const listeners = new AbortController();
+    const stop = () => {
+      listeners.abort();
+      if (gutter.hasPointerCapture(pointerId)) gutter.releasePointerCapture(pointerId);
+      stopResize.current = null;
+    };
+    stopResize.current = stop;
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      // WKWebView can miss the release outside the window.
+      if (!(ev.buttons & 1) || !gutter.hasPointerCapture(pointerId)) {
+        stop();
+        return;
+      }
       const cur = horizontal ? ev.clientX : ev.clientY;
       let delta = (cur - startPos) / total;
       // Keep both neighbours above the minimum share.
@@ -591,16 +613,15 @@ function SplitTree({
       next[i + 1] = base[i + 1] - delta;
       resizeSplit(path, next);
     };
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
+    const onEnd = (ev: PointerEvent) => {
+      if (ev.pointerId === pointerId) stop();
     };
-    document.body.style.cursor = horizontal ? "col-resize" : "row-resize";
-    document.body.style.userSelect = "none";
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    const options = { capture: true, signal: listeners.signal };
+    window.addEventListener("pointermove", onMove, options);
+    window.addEventListener("pointerup", onEnd, options);
+    window.addEventListener("pointercancel", onEnd, options);
+    window.addEventListener("lostpointercapture", onEnd, options);
+    window.addEventListener("blur", stop, { signal: listeners.signal });
   };
 
   return (
@@ -610,7 +631,7 @@ function SplitTree({
           {i > 0 && (
             <div
               className={`split-gutter ${pane.dir}`}
-              onMouseDown={(e) => startDrag(i - 1, e)}
+              onPointerDown={(e) => startDrag(i - 1, e)}
             />
           )}
           <div className="split-cell" style={{ flexGrow: sizes[i] }}>

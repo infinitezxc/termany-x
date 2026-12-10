@@ -2282,6 +2282,8 @@ html.tauri #root {
    0, no pane border) get it at rest via --split-gutter-line so they keep their
    hairline dividers. ::after widens the mouse hit area past the visible gap. */
 .split-gutter {
+  touch-action: none;
+  user-select: none;
   flex: 0 0 var(--pane-split-gap);
   position: relative;
   z-index: 5;
