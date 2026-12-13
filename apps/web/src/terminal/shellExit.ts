@@ -78,3 +78,8 @@ export function sshExitDisposition(exit: ShellExit | undefined): SshExitDisposit
   if (exit.exitCode === SSH_CONNECTION_LOST) return "reconnect";
   return "go-local";
 }
+
+// Stop automatic reattaches after a sustained outage. Enter starts a fresh budget.
+export function tmuxReconnectDelay(attempts: number): number | null {
+  return attempts >= 6 ? null : Math.min(30_000, 2_000 * 2 ** attempts);
+}

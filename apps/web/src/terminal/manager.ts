@@ -36,6 +36,7 @@ import {
   RESTART_HEALTHY_MS,
   shellExitDisposition,
   sshExitDisposition,
+  tmuxReconnectDelay,
 } from "./shellExit";
 import { SHIFT_ENTER_DATA, isShiftEnterNewline } from "./shiftEnter";
 import { forgetSessionUrls, noteSessionOutput } from "./servedUrls";
@@ -935,6 +936,7 @@ function deliverTerminalInput(
   if ((sshTarget || session.tmuxSession) && session.ended) {
     if (/[\r\n]/.test(data)) {
       term.write("\r\n");
+      session.reconnectAttempts = 0;
       session.restart?.();
     }
     return;
@@ -1459,13 +1461,10 @@ function installStuckDragGuard() {
 
 /** A tmux attach that lasted this long counts as having reconnected. */
 const TMUX_RECONNECT_HEALTHY_MS = 30_000;
-const TMUX_RECONNECT_BASE_MS = 2_000;
-const TMUX_RECONNECT_MAX_MS = 30_000;
 
 /** Reattach an ended tmux session after a backoff; network recovery skips the wait. */
-function scheduleTmuxReconnect(session: Session) {
+function scheduleTmuxReconnect(session: Session, delay: number) {
   if (session.reconnectTimer !== null) window.clearTimeout(session.reconnectTimer);
-  const delay = Math.min(TMUX_RECONNECT_MAX_MS, TMUX_RECONNECT_BASE_MS * 2 ** session.reconnectAttempts);
   session.reconnectAttempts++;
   session.reconnectTimer = window.setTimeout(() => {
     session.reconnectTimer = null;
@@ -1481,7 +1480,6 @@ function installOnlineReconnect() {
   window.addEventListener("online", () => {
     for (const session of sessions.values()) {
       if (session.reconnectTimer === null) continue;
-      session.reconnectAttempts = 0;
       session.restart?.();
     }
   });
@@ -1787,12 +1785,12 @@ function getSession(id: string, cwdFrom?: string[], sshTarget?: string, paneId =
         // when another connection displaced this one: that client owns it now.
         const retrying = tmuxSession && !detail?.displaced;
         if (retrying && Date.now() - session.spawnedAt > TMUX_RECONNECT_HEALTHY_MS) session.reconnectAttempts = 0;
-        // Each failed retry would print the same line; say it once per outage.
-        if (!retrying || session.reconnectAttempts === 0) {
+        const delay = retrying ? tmuxReconnectDelay(session.reconnectAttempts) : null;
+        if (delay === null || session.reconnectAttempts === 0) {
           const message = translate(getLanguage(), reason ? "ssh.sessionError" : "ssh.sessionEnded", reason ? { reason } : undefined);
           term.write(`\r\n\x1b[2m[${message}]\x1b[0m\r\n`);
         }
-        if (retrying) scheduleTmuxReconnect(session);
+        if (delay !== null) scheduleTmuxReconnect(session, delay);
         return;
       }
       // A truthy reason means the WebSocket itself couldn't connect, which
@@ -2130,7 +2128,8 @@ export function attachSession(
   }
   owned.add(id);
   const s = getSession(id, cwdFrom, sshTarget, paneId, tmuxSession);
-  if ((sshTarget || tmuxSession) && s.ended) s.restart?.();
+  // Remounting a pane must not bypass a scheduled retry or an exhausted budget.
+  if (sshTarget && !tmuxSession && s.ended) s.restart?.();
   host.appendChild(s.el);
   if (!s.opened) {
     s.term.open(s.el); // el is now in the document — renderer initialises correctly

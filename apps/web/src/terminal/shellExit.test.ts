@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SHELL_EXIT_CLOSE_CODE, encodeShellExit, parseShellExit } from "@termany/core";
-import { RESTART_HEALTHY_MS, shellExitDisposition, sshExitDisposition } from "./shellExit";
+import { RESTART_HEALTHY_MS, shellExitDisposition, sshExitDisposition, tmuxReconnectDelay } from "./shellExit";
 
 const LONG_LIVED = RESTART_HEALTHY_MS + 1;
 const JUST_SPAWNED = 120;
@@ -111,4 +111,9 @@ test("an SSH pane whose connection dropped stays remote and waits to reconnect",
   assert.equal(sshExitDisposition({ exitCode: 255 }), "reconnect");
   assert.equal(sshExitDisposition({ exitCode: 0, signal: 9 }), "reconnect");
   assert.equal(sshExitDisposition(undefined), "reconnect");
+});
+
+test("tmux retries back off and stop even if the host stays offline", () => {
+  assert.deepEqual(Array.from({ length: 8 }, (_, i) => tmuxReconnectDelay(i)),
+    [2000, 4000, 8000, 16000, 30000, 30000, null, null]);
 });

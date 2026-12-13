@@ -5,6 +5,7 @@ import { EnvHttpProxyAgent, setGlobalDispatcher } from "undici";
 setGlobalDispatcher(new EnvHttpProxyAgent());
 
 import { spawn } from "node-pty";
+import { checkPtyPressure } from "./ptyPressure.js";
 import { TerminalState } from "./terminalState.js";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -2657,6 +2658,9 @@ wss.on("connection", async (ws: WebSocket, req) => {
   const cwd = await resolveSpawnCwd(url.searchParams.get("cwdFrom"), sessionId, true);
   if (closed) return;
 
+  checkPtyPressure((warning) => {
+    if (isOpen(ws)) ws.send(`\r\n\x1b[33m${warning}\x1b[0m\r\n`);
+  });
   let pty: ReturnType<typeof spawn>;
   try {
     const localTmux = !sshArgs && !!tmuxSession;
