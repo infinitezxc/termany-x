@@ -10,6 +10,7 @@ import { useEffect, useRef } from "react";
 import { applyTextInputProps } from "../textInputProps";
 import { gitLineChanges, gitDiffUpdates, setGitBase } from "../fileGitChanges";
 import { createFindPanel } from "./EditorFindPanel";
+import { fileReloadChange } from "../fileReload";
 import { fileMinimap } from "../fileMinimap";
 
 /** Match the app's own chrome instead of CodeMirror's default white/dark-blue
@@ -31,6 +32,17 @@ const appTheme = EditorView.theme({
 /** Marks the edit that swaps in a fresh copy of the file from disk, so it
  *  doesn't count as the user's own (unsaved) change. */
 const fromDisk = Annotation.define<boolean>();
+
+// A rewrite spanning the visible line maps CodeMirror's scroll anchor back
+// to the start of the edit. Keep the old position in that case. Leave normal
+// appends, edits above the viewport and bottom-following to CodeMirror.
+function reloadScroll(view: EditorView, { from, to }: { from: number; to: number }) {
+  if (from === to || from >= view.viewport.to || to <= view.viewport.from) return;
+  const { scrollTop, clientHeight, scrollHeight } = view.scrollDOM;
+  if (scrollTop <= 0 || scrollTop + clientHeight >= scrollHeight - 1) return;
+  const anchor = view.lineBlockAtHeight(scrollTop).from;
+  if (from < anchor && anchor < to) return view.scrollSnapshot();
+}
 
 /** An editor as it was when torn down — see CodeEditor's `onUnmount`. */
 export interface EditorSnapshot {
@@ -200,18 +212,11 @@ export function CodeEditor({
     const synced = syncedRef.current;
     if (synced && synced.content === content && synced.loadedAt === loadedAt) return;
     syncedRef.current = { content, loadedAt };
-    const doc = view.state.doc.toString();
-    if (doc !== content) {
-      let from = 0;
-      const max = Math.min(doc.length, content.length);
-      while (from < max && doc.charCodeAt(from) === content.charCodeAt(from)) from++;
-      let end = 0;
-      while (
-        end < max - from &&
-        doc.charCodeAt(doc.length - 1 - end) === content.charCodeAt(content.length - 1 - end)
-      ) end++;
+    const changes = fileReloadChange(view.state.doc.toString(), content);
+    if (changes) {
       view.dispatch({
-        changes: { from, to: doc.length - end, insert: content.slice(from, content.length - end) },
+        changes,
+        effects: reloadScroll(view, changes),
         annotations: fromDisk.of(true),
       });
     }
