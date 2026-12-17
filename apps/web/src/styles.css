@@ -1595,9 +1595,40 @@ html.tauri #root {
   box-shadow:
     0 0 0 1px color-mix(in srgb, var(--bg-2) 72%, transparent),
     0 0 0 3px rgba(245, 158, 11, 0.16);
-  animation: agent-dot-pulse 1.4s ease-in-out infinite;
+  animation: agent-dot-pulse 2s ease-in-out infinite;
 }
 .agent-dot.done {
+  position: relative;
+  color: #34e887;
+  box-shadow:
+    inset 0 0 0 1.5px currentColor,
+    0 0 5px color-mix(in srgb, currentColor 60%, transparent);
+}
+:root[data-appearance="light"] .agent-dot.done {
+  color: #07954a;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .agent-dot.done::before,
+  .agent-dot.done::after {
+    content: "";
+    position: absolute;
+    inset: -6px;
+    border: 1.5px solid currentColor;
+    border-radius: inherit;
+    pointer-events: none;
+    animation: agent-dot-ripple 2s linear infinite;
+  }
+  .agent-dot.done::after {
+    animation-delay: -1s;
+  }
+}
+@keyframes agent-dot-ripple {
+  from { opacity: 1; transform: scale(0.4); }
+  /* Fade before the ring reaches the count, 4px beyond the dot. */
+  65% { opacity: 0.58; transform: scale(0.79); }
+  to { opacity: 0; transform: scale(1); }
+}
+.agent-dot.read {
   background: #22c55e;
 }
 .agent-dot.error {

@@ -252,7 +252,8 @@ export default {
 
   "activity.genericAgent": "AI assistant",
   "activity.error": "{agent} needs attention",
-  "activity.done": "{agent} finished",
+  "activity.done": "{agent} finished, unread",
+  "activity.read": "{agent} finished, read",
   "activity.working": "{agent} is working",
   "markdown.copy": "Copy code",
   "markdown.run": "Run in a new pane",

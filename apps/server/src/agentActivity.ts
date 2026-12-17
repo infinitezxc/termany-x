@@ -4,6 +4,7 @@ export type AgentActivityStatus = "working" | "done" | "error";
 
 export interface AgentActivity {
   status: AgentActivityStatus;
+  read?: boolean;
   agent?: string;
   updatedAt: number;
   /** Monotonically increasing task generation for compare-and-set transitions. */
@@ -28,9 +29,10 @@ interface SessionStreamState {
   agentActive: boolean;
   /** A register request owns the next Enter, so it must not create a second epoch. */
   awaitingRegisteredInput: boolean;
+  /** Attaching paints an existing conversation before we know whether it is busy. */
+  restoring?: boolean;
   /** True once the PTY's foreground job left the shell, until it comes back. */
   sawForegroundCommand: boolean;
-  acknowledgedEpoch?: number;
   taskEpoch: number;
   input: string;
   /** Bounded raw tail used only to recognize a real interactive agent banner. */
@@ -171,23 +173,23 @@ export class AgentActivityTracker {
     const stream = this.stream(id);
     if (stream.agentActive) return;
     stream.agent = cleanAgent(agent);
-    this.startTask(id, agent, false);
+    this.startTask(id, agent, "attach");
   }
 
   /** Registering working is the authoritative start of one new task. */
   register(
     id: string,
     agent?: string,
-    status: AgentActivityStatus = "working",
+    status: AgentActivityStatus | "restore" = "working",
   ): void {
     const normalizedAgent = cleanAgent(agent);
     const stream = this.stream(id);
     if (normalizedAgent) stream.agent = normalizedAgent;
-    if (status === "working") {
-      this.startTask(id, stream.agent, true);
+    if (status === "working" || status === "restore") {
+      this.startTask(id, stream.agent, status === "restore" ? "restore" : "register");
       return;
     }
-    if (!this.activities.has(id)) this.startTask(id, stream.agent, false);
+    if (!this.activities.has(id)) this.startTask(id, stream.agent);
     this.setCurrent(id, status, stream.taskEpoch, stream.agent);
   }
 
@@ -250,7 +252,7 @@ export class AgentActivityTracker {
     if (interactiveAgent) {
       stream.agent = interactiveAgent;
       if (!stream.agentActive && this.activities.get(id)?.status !== "working") {
-        this.startTask(id, interactiveAgent, false);
+        this.attachAgent(id, interactiveAgent);
       }
       return;
     }
@@ -313,7 +315,7 @@ export class AgentActivityTracker {
   }
 
   /** Apply a rendered-screen idle observation only to the task it observed. */
-  reportIdle(id: string, taskEpoch: number, agentActive: boolean): boolean {
+  reportIdle(id: string, taskEpoch: number, agentActive: boolean, sawBusy = false): boolean {
     const current = this.activities.get(id);
     if (!current || current.taskEpoch !== taskEpoch) return false;
     const stream = this.stream(id);
@@ -331,6 +333,7 @@ export class AgentActivityTracker {
     if (current.status !== "working") {
       return current.status === "done";
     }
+    if (sawBusy) stream.restoring = false;
     this.setCurrent(id, "done", taskEpoch, current.agent ?? stream.agent);
     return true;
   }
@@ -359,9 +362,7 @@ export class AgentActivityTracker {
     const stream = this.stream(id);
     if (stream.taskEpoch !== taskEpoch) return false;
     if (!stream.agentActive) return false;
-    stream.awaitingRegisteredInput = false;
-    if (current.status === "working") return true;
-    this.setCurrent(id, "working", taskEpoch, current.agent ?? stream.agent);
+    this.confirmWorking(id, current, current.agent ?? stream.agent);
     return true;
   }
 
@@ -406,25 +407,18 @@ export class AgentActivityTracker {
     this.onChange?.();
   }
 
-  /**
-   * Accept acknowledgements only for that exact task generation after the
-   * agent has returned control to the shell. Exit normally clears it first.
-   * While its TUI still owns input, green is the current state of that live agent session rather
-   * than a read-once notification.
-   */
+  /** Reading a live completion leaves the agent visible until its TUI exits. */
   acknowledge(items: AgentActivityAcknowledgement[]): void {
     let changed = false;
     for (const { id, taskEpoch } of items) {
       const current = this.activities.get(id);
-      if (
-        current?.status !== "done" ||
-        current.taskEpoch !== taskEpoch ||
-        this.stream(id).agentActive
-      ) {
-        continue;
+      if (current?.status !== "done" || current.taskEpoch !== taskEpoch) continue;
+      if (this.stream(id).agentActive) {
+        if (current.read) continue;
+        current.read = true;
+      } else {
+        this.activities.delete(id);
       }
-      this.activities.delete(id);
-      this.stream(id).acknowledgedEpoch = taskEpoch;
       changed = true;
     }
     if (changed) this.onChange?.();
@@ -486,19 +480,20 @@ export class AgentActivityTracker {
       stream.awaitingRegisteredInput = false;
       return;
     }
-    this.startTask(id, stream.agent, false);
+    this.startTask(id, stream.agent);
   }
 
   private startTask(
     id: string,
     agent?: string,
-    awaitingRegisteredInput = false,
+    source: "attach" | "restore" | "register" | "input" = "input",
   ): void {
     const stream = this.stream(id);
     stream.taskEpoch =
       stream.taskEpoch >= Number.MAX_SAFE_INTEGER ? 1 : stream.taskEpoch + 1;
     stream.agentActive = true;
-    stream.awaitingRegisteredInput = awaitingRegisteredInput;
+    stream.awaitingRegisteredInput = source === "register" || source === "restore";
+    stream.restoring = source === "attach" || source === "restore";
     stream.input = "";
     this.setCurrent(
       id,
@@ -508,34 +503,25 @@ export class AgentActivityTracker {
     );
   }
 
-  private applyOutputTransition(
-    id: string,
-    status: AgentActivityStatus,
-    agent?: string,
-  ): void {
+  /** Busy evidence from either the live screen or OSC confirms a real turn. */
+  private confirmWorking(id: string, current: AgentActivity, agent?: string): void {
     const stream = this.stream(id);
-    if (status === "working") {
-      const activeChanged = !stream.agentActive;
-      stream.agentActive = true;
-      stream.awaitingRegisteredInput = false;
-      const current = this.activities.get(id);
-      if (!current || current.status !== "working") {
-        this.startTask(id, agent, false);
-      } else {
-        const statusChanged = this.setCurrent(
-          id,
-          "working",
-          current.taskEpoch,
-          agent,
-        );
-        if (activeChanged && !statusChanged) this.onChange?.();
-      }
-      return;
-    }
-    const current = this.activities.get(id);
-    if (!current) return;
+    const wasActive = stream.agentActive;
+    stream.agentActive = true;
     stream.awaitingRegisteredInput = false;
-    this.setCurrent(id, status, current.taskEpoch, agent ?? current.agent);
+    stream.restoring = false;
+    if (!this.setCurrent(id, "working", current.taskEpoch, agent) && !wasActive) this.onChange?.();
+  }
+
+  private applyOutputTransition(id: string, status: AgentActivityStatus, agent?: string): void {
+    const current = this.activities.get(id);
+    if (status === "working") {
+      if (current?.status === "working") this.confirmWorking(id, current, agent);
+      else this.startTask(id, agent);
+    } else if (current) {
+      this.stream(id).awaitingRegisteredInput = false;
+      this.setCurrent(id, status, current.taskEpoch, agent);
+    }
   }
 
   private setCurrent(
@@ -553,9 +539,12 @@ export class AgentActivityTracker {
     ) {
       return false;
     }
+    const alreadyRead = previous?.taskEpoch === taskEpoch && previous.read;
+    const read = status === "done" && (this.stream(id).restoring || alreadyRead);
     this.activities.set(id, {
       status,
       agent: normalizedAgent,
+      ...(read ? { read: true } : {}),
       updatedAt: this.now(),
       taskEpoch,
     });

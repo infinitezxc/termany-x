@@ -31,12 +31,14 @@ export class AgentIdleWatcher {
   private armedSignature: string | null = null;
   private armed: { at: number; transition: AgentScreenTransition } | null = null;
   private lastBusyVisible = false;
+  private busyEpoch?: number;
 
   constructor(private readonly quietMs: number = AGENT_IDLE_QUIET_MS) {}
 
   /** Feed the rendered screen after a PTY write landed. */
-  update(view: AgentScreenView, now: number): void {
+  update(view: AgentScreenView, now: number, taskEpoch?: number): void {
     const transition = this.transition(view);
+    if (this.lastBusyVisible) this.busyEpoch = taskEpoch;
     if (!transition) {
       this.armed = null;
       return;
@@ -71,8 +73,14 @@ export class AgentIdleWatcher {
     return this.lastBusyVisible;
   }
 
+  /** Busy evidence must survive the idle repaint, but only for this turn. */
+  sawBusy(taskEpoch: number): boolean {
+    return this.busyEpoch === taskEpoch;
+  }
+
   /** A new task on the same session starts from a clean slate. */
   reset(isAlternate: boolean): void {
+    this.busyEpoch = undefined;
     this.sawAlternate = isAlternate;
     this.sawInputPrompt = false;
     this.armed = null;

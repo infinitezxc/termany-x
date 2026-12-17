@@ -1,3 +1,4 @@
+import type { Pane, TreeNode } from "../state/store";
 import { installCodexSelection } from "./codexSelection";
 import { WebSocketBackend, restoreTerminalSnapshot, STALE_MODE_RESET, type ITerminalBackend, type TerminalSnapshot } from "@termany/core";
 import { getLanguage, translate } from "../i18n";
@@ -26,6 +27,7 @@ import {
   AgentIdleWatcher,
   type AgentScreenTransition,
 } from "./agentIdleWatcher";
+import { completionRead } from "./agentCompletion";
 import { readAgentScreen } from "./agentScreenView";
 import { WheelLineAccumulator } from "./wheelScroll";
 import { SYMBOLS_FONT_FAMILY, withSymbolsFallback } from "./fonts";
@@ -217,7 +219,8 @@ const glyphAtlasRepairer = createGlyphAtlasRepairer({
 const activeSessionByPane = new Map<string, string>();
 const sessionIdsByPane = new Map<string, Set<string>>();
 const pendingCommands = new Map<string, string[]>();
-const shellReadyCommands = new Map<string, string[]>();
+type ShellCommand = string | { resume: string };
+const shellReadyCommands = new Map<string, ShellCommand[]>();
 const scrollListeners = new Map<string, Set<(state: TerminalScrollState) => void>>();
 const connectionStatusListeners = new Set<() => void>();
 const SSH_EXIT_EVENT = "termany:ssh-session-exited";
@@ -288,6 +291,16 @@ export function paneActivityId(paneId: string, sshTarget?: string): string {
   return activeSessionByPane.get(paneId) ?? terminalSessionId(paneId, sshTarget);
 }
 
+/** Each leaf's runtime session id, which is what agent activity is keyed by. */
+export function paneLeafIds(pane: Pane): string[] {
+  return pane.kind === "leaf" ? [paneActivityId(pane.id, pane.sshTarget)] : pane.children.flatMap(paneLeafIds);
+}
+
+/** All tabs of this page, excluding nested pages. */
+export function ownLeafIds(node: TreeNode): string[] {
+  return node.htabs.flatMap((tab) => paneLeafIds(tab.layout));
+}
+
 /** Point a pane at a session; activity views resolve panes through this map. */
 function setActiveSession(paneId: string, id: string) {
   if (activeSessionByPane.get(paneId) === id) return;
@@ -302,6 +315,7 @@ export type AgentActivityStatus = "working" | "done" | "error";
 
 export type AgentActivity = {
   status: AgentActivityStatus;
+  read?: boolean;
   agent?: string;
   updatedAt: number;
   taskEpoch: number;
@@ -356,6 +370,7 @@ function clearAgentIdleTimer(id: string) {
 
 function applyAgentActivityPayload(payload: any) {
   if (!payload?.activities || typeof payload.activities !== "object") return;
+  let sameInstance = true;
   if (
     typeof payload.instance === "string" &&
     Number.isFinite(Number(payload.revision))
@@ -377,6 +392,7 @@ function applyAgentActivityPayload(payload: any) {
           );
         }
       }
+      sameInstance = false;
       agentActivityInstance = payload.instance;
     }
     agentActivityRevision = revision;
@@ -402,6 +418,11 @@ function applyAgentActivityPayload(payload: any) {
     const updatedAt = Number(raw.updatedAt);
     next.set(id, {
       status: raw.status,
+      read: raw.status === "done" && completionRead(
+        sameInstance ? agentActivities.get(id) : undefined,
+        taskEpoch,
+        raw.read === true,
+      ),
       agent,
       updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now(),
       taskEpoch,
@@ -416,21 +437,14 @@ function applyAgentActivityPayload(payload: any) {
       : [],
   );
 
-  const before = [...agentActivities.entries()]
-    .map(
-      ([id, activity]) =>
-        `${id}:${activity.status}:${activity.agent ?? ""}:${activity.updatedAt}:${activity.taskEpoch}`,
-    )
-    .join("|");
-  const after = [...next.entries()]
-    .map(
-      ([id, activity]) =>
-        `${id}:${activity.status}:${activity.agent ?? ""}:${activity.updatedAt}:${activity.taskEpoch}`,
-    )
-    .join("|");
-  const activeBefore = [...agentActiveSessions].sort().join("|");
-  const activeAfter = [...nextActiveSessions].sort().join("|");
-  if (before === after && activeBefore === activeAfter) {
+  const unchanged = next.size === agentActivities.size &&
+    nextActiveSessions.size === agentActiveSessions.size &&
+    [...nextActiveSessions].every((id) => agentActiveSessions.has(id)) &&
+    [...next].every(([id, activity]) => {
+      const previous = agentActivities.get(id);
+      return previous && activityKey(previous) === activityKey(activity);
+    });
+  if (unchanged) {
     for (const id of next.keys()) completeAgentActivityIfIdle(id);
     return;
   }
@@ -478,6 +492,7 @@ function ensureAgentActivitySync() {
 async function registerRemoteAgentActivity(
   id: string,
   agent: string,
+  restoring = false,
 ): Promise<boolean> {
   if (isDemo) return true;
   const controller = new AbortController();
@@ -489,7 +504,7 @@ async function registerRemoteAgentActivity(
     const response = await fetch(`${apiUrl()}/api/activity/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id, agent }),
+      body: JSON.stringify({ id, agent, restoring }),
       signal: controller.signal,
     });
     if (!response.ok) return false;
@@ -525,7 +540,7 @@ function setAgentActivity(
 ) {
   const prev = agentActivities.get(id);
   if (agent) agentSessionKinds.set(id, agent);
-  const next = {
+  const next: AgentActivity = {
     status,
     agent: agent ?? prev?.agent,
     updatedAt: Date.now(),
@@ -544,6 +559,7 @@ function setAgentActivity(
   ) {
     return;
   }
+  if (status === "done") next.read = completionRead(prev, next.taskEpoch);
   agentActivities.set(id, next);
   notifyAgentActivity();
 }
@@ -590,7 +606,7 @@ function observeScreenForActivity(id: string): RenderedAgentTransition | null {
   const session = sessions.get(id);
   if (!session) return null;
   const watcher = agentIdleWatcher(id);
-  watcher.update(readAgentScreen(session.term), Date.now());
+  watcher.update(readAgentScreen(session.term), Date.now(), agentActivities.get(id)?.taskEpoch);
   return watcher.pending;
 }
 
@@ -726,6 +742,7 @@ function completeAgentActivityIfIdle(id: string) {
             taskEpoch: observedEpoch,
             status: confirmed.status,
             agentActive: confirmed.agentActive,
+            sawBusy: watcher.sawBusy(observedEpoch),
           }),
         });
         if (response.ok) {
@@ -797,7 +814,8 @@ function resumeAgentActivity(id: string, activity: AgentActivity) {
       // A refused or unsent retraction has to give the optimistic yellow back,
       // or the entry condition above stays false and the retry never comes.
       if (!accepted && sameTask && latest?.status === "working") {
-        setAgentActivity(id, activity.status, activity.agent, activity.taskEpoch);
+        agentActivities.set(id, activity);
+        notifyAgentActivity();
       }
       // Only a report that never got an answer is worth asking again; a
       // refusal stands, or the dot strobes against a server that keeps saying
@@ -843,8 +861,6 @@ function updateAgentActivityFromOutput(id: string, data: string) {
 }
 
 function noteAgentInput(id: string, data: string, isSubmit = true) {
-  clearAgentIdleTimer(id);
-  agentIdleReports.delete(id);
   if (!isDemo) return;
   // A synthetic newline is never a submit — in demo mode no less, where the
   // scripted reply still drives the activity animation from its own output.
@@ -952,14 +968,16 @@ export function subscribeAgentActivity(listener: () => void): () => void {
   return () => agentActivityListeners.delete(listener);
 }
 
+function activityKey(activity: AgentActivity): string {
+  return `${activity.status}:${activity.agent ?? ""}:${activity.updatedAt}:${activity.taskEpoch}:${!!activity.read}`;
+}
+
 export function agentActivitySnapshot(ids: string[]): string {
   return ids.map((id) => {
     id = activeSessionId(id);
     const activity = agentActivities.get(id);
     const active = agentActiveSessions.has(id) ? "active" : "inactive";
-    return activity
-      ? `${id}:${active}:${activity.status}:${activity.agent ?? ""}:${activity.updatedAt}:${activity.taskEpoch}`
-      : `${id}:${active}:`;
+    return `${id}:${active}:${activity ? activityKey(activity) : ""}`;
   }).join("|");
 }
 
@@ -975,54 +993,41 @@ export function activeAgentKind(id: string): string | undefined {
   return agentActivities.get(id)?.agent ?? agentSessionKinds.get(id);
 }
 
-export function aggregateAgentActivity(ids: string[]): AgentActivity | null {
-  let best: AgentActivity | null = null;
-  const rank: Record<AgentActivityStatus, number> = { error: 3, working: 2, done: 1 };
-  for (const id of ids) {
-    const activity = agentActivities.get(activeSessionId(id));
-    if (!activity) continue;
-    if (
-      !best ||
-      rank[activity.status] > rank[best.status] ||
-      (rank[activity.status] === rank[best.status] && activity.updatedAt > best.updatedAt)
-    ) {
-      best = activity;
-    }
-  }
-  return best;
+export function paneAgentActivity(id: string): AgentActivity | undefined {
+  return agentActivities.get(activeSessionId(id));
 }
 
-export type AgentActivitySummary = Record<AgentActivityStatus, number>;
+export const ACTIVITY_INDICATORS = ["working", "done", "read", "error"] as const;
+export type ActivityIndicator = (typeof ACTIVITY_INDICATORS)[number];
+export type AgentActivitySummary = Record<ActivityIndicator, number>;
+
+export function activityIndicator(activity: Pick<AgentActivity, "status" | "read">): ActivityIndicator {
+  return activity.status === "done" && activity.read ? "read" : activity.status;
+}
 
 export function agentActivitySummary(ids: string[]): AgentActivitySummary {
-  const summary: AgentActivitySummary = { working: 0, done: 0, error: 0 };
+  const summary: AgentActivitySummary = { working: 0, done: 0, read: 0, error: 0 };
   for (const id of new Set(ids)) {
-    const activity = agentActivities.get(activeSessionId(id));
-    if (activity) summary[activity.status]++;
+    const activity = paneAgentActivity(id);
+    if (activity) summary[activityIndicator(activity)]++;
   }
   return summary;
 }
 
 export function acknowledgeAgentActivities(ids: string[]) {
   const items = [...new Set(ids.map(activeSessionId))].flatMap((id) => {
-    // A finished turn inside a still-open agent TUI is session state, not a
-    // read-once notification. Navigation (active row, page, tab and pane
-    // focus) all comes through here, so refuse the acknowledgement before it
-    // reaches the server. The server repeats this guard for cross-window and
-    // stale-client safety, but keeping it here also makes a click incapable
-    // of removing the row while the local activity snapshot says it is live.
-    if (agentActiveSessions.has(id)) return [];
     const activity = agentActivities.get(id);
-    return activity?.status === "done"
+    return activity?.status === "done" && !activity.read
       ? [{ id, taskEpoch: activity.taskEpoch }]
       : [];
   });
   if (!items.length) return;
   if (isDemo) {
     for (const { id, taskEpoch } of items) {
-      if (agentActivities.get(id)?.taskEpoch === taskEpoch) {
-        agentActivities.delete(id);
-      }
+      const activity = agentActivities.get(id);
+      if (activity?.taskEpoch !== taskEpoch) continue;
+      if (agentActiveSessions.has(id)) activity.read = true;
+      else agentActivities.delete(id);
     }
     notifyAgentActivity();
     return;
@@ -1041,7 +1046,7 @@ export function acknowledgeAgentActivities(ids: string[]) {
 }
 
 export function agentActivityTitle(
-  activity: Pick<AgentActivity, "status" | "agent" | "updatedAt">,
+  activity: { status: ActivityIndicator; agent?: string },
 ): string {
   const language = getLanguage();
   const agent = activity.agent
@@ -2395,15 +2400,16 @@ function configuredAgentForCommand(command: string) {
     });
 }
 
-async function performSendCommand(id: string, command: string): Promise<void> {
+async function performSendCommand(id: string, input: ShellCommand): Promise<void> {
   const session = sessions.get(id);
   if (!session) return;
+  const command = typeof input === "string" ? input : input.resume;
   const agent = configuredAgentForCommand(command);
   if (agent) {
     agentSessionKinds.set(id, agent.id);
     startLocalAgentActivity(id, agent.id);
     // Register before the command can emit a completion transition.
-    await registerRemoteAgentActivity(id, agent.id);
+    await registerRemoteAgentActivity(id, agent.id, typeof input !== "string");
     if (sessions.get(id) !== session) return;
   }
   clearAgentIdleTimer(id);
@@ -2414,7 +2420,7 @@ async function performSendCommand(id: string, command: string): Promise<void> {
  * Type a command into the session's shell and press Enter, as if the user
  * had. Agent launch commands register yellow before they can produce output.
  */
-export function sendCommand(id: string, command: string): Promise<void> {
+export function sendCommand(id: string, command: ShellCommand): Promise<void> {
   id = activeSessionId(id);
   const previous = commandSendChains.get(id) ?? Promise.resolve();
   const run = previous
@@ -2442,7 +2448,7 @@ export function queueCommand(id: string, command: string) {
  * question); sending on a fixed timer lets that prompt consume the command's
  * first character and leaves `url ...` where `curl ...` was intended.
  */
-export function queueCommandWhenShellReady(id: string, command: string) {
+export function queueCommandWhenShellReady(id: string, command: ShellCommand) {
   id = activeSessionId(id);
   shellReadyCommands.set(id, [...(shellReadyCommands.get(id) ?? []), command]);
   flushShellReadyCommands(id);

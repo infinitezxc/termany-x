@@ -207,3 +207,60 @@ test("a foreground remote agent keeps red even with background jobs", () => {
   assert.equal(t.snapshot()["ssh-pane"].status, "error");
   assert.deepEqual(t.activeSessionIds(), ["ssh-pane"]);
 });
+
+test("reading a live pane syncs once and a resumed turn finishes unread again", () => {
+  const { tracker: t, changes } = tracker();
+  t.register("s1", "codex");
+  t.register("s2", "codex");
+  t.reportIdle("s1", 1, true);
+  t.reportIdle("s2", 1, true);
+  const before = changes();
+  const ack = [{ id: "s1", taskEpoch: 1 }];
+  t.acknowledge(ack);
+  t.acknowledge(ack);
+  t.reportIdle("s1", 1, true);
+  assert.equal(changes(), before + 1);
+  assert.equal(t.snapshot().s1.status, "done");
+  assert.equal(t.snapshot().s1.read, true);
+  assert.ok(!t.snapshot().s2.read);
+  t.reportWorking("s1", 1);
+  t.reportIdle("s1", 1, true);
+  assert.ok(!t.snapshot().s1.read);
+  t.acknowledge(ack);
+  t.noteInput("s1", "next\r");
+  t.reportIdle("s1", 2, true);
+  t.acknowledge(ack);
+  assert.equal(t.snapshot().s1.taskEpoch, 2);
+  assert.ok(!t.snapshot().s1.read);
+});
+
+test("restoring idle history stays read, including when the banner beats the tmux lookup", () => {
+  for (const source of ["tmux", "banner", "shell"]) {
+    const { tracker: t } = tracker();
+    if (source === "shell") {
+      t.register("pane", "codex", "restore");
+      t.noteInput("pane", "codex resume abc\r");
+    } else {
+      if (source === "banner") t.noteOutput("pane", ">_ OpenAI Codex (v1) /model to change");
+      t.attachAgent("pane", "codex");
+    }
+    assert.equal(t.reportIdle("pane", 1, true), true);
+    assert.equal(t.snapshot().pane.read, true, source);
+    assert.deepEqual(t.activeSessionIds(), ["pane"]);
+    t.noteInput("pane", "actual task\r");
+    t.attachAgent("pane", "codex");
+    assert.equal(t.reportIdle("pane", 2, true), true);
+    assert.ok(!t.snapshot().pane.read, source);
+  }
+});
+
+test("attaching during actual work still notifies when that work finishes", () => {
+  const { tracker: t } = tracker();
+  t.attachAgent("screen", "claude");
+  t.reportIdle("screen", 1, true, true);
+  assert.ok(!t.snapshot().screen.read);
+  t.attachAgent("osc", "codex");
+  t.noteOutput("osc", "\x1b]778;working;codex\x07\x1b]778;done;codex\x07");
+  assert.equal(t.snapshot().osc.status, "done");
+  assert.ok(!t.snapshot().osc.read);
+});

@@ -1,3 +1,4 @@
+import { ActivityCounts } from "./ActivityCounts";
 import { toggleWorkspaceSwitcher } from "../workspaceSwitcherEvents";
 import { PageDragGesture } from "../pageDragGesture";
 import { textInputProps } from "../textInputProps";
@@ -8,14 +9,13 @@ import { useImeGuard } from "../imeGuard";
 import { withShortcut } from "../keybindings";
 import { activePageId, activeWorkspace, HTAB_DRAG_MIME, useStore, type TreeNode } from "../state/store";
 import {
-  acknowledgeAgentActivities,
   agentActivitySummary,
   agentActivitySnapshot,
-  agentActivityTitle,
   hasActiveAgentSession,
-  paneActivityId,
+  ownLeafIds,
   subscribeAgentActivity,
-  type AgentActivityStatus,
+  ACTIVITY_INDICATORS,
+  type ActivityIndicator,
 } from "../terminal/manager";
 import { ChevronIcon, CloseIcon, CollapseAllIcon, MoreIcon, PageIcon, PlusIcon } from "./icons";
 
@@ -25,27 +25,14 @@ const DEFAULT_WIDTH = 240;
 const MIN_WIDTH = 160;
 const MAX_WIDTH = 480;
 const clampWidth = (width: number) => Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, width));
-const ACTIVITY_STATUSES = ["working", "done", "error"] as const;
 type TreeDropPos = "into" | "before" | "after";
 type NodeDragUi = { id: string; targetId: string | null; pos: TreeDropPos | null; overTree: boolean };
 
-/** Each leaf's runtime session id, which is what agent activity is keyed by. */
-function paneLeafIds(pane: TreeNode["htabs"][number]["layout"]): string[] {
-  return pane.kind === "leaf" ? [paneActivityId(pane.id, pane.sshTarget)] : pane.children.flatMap(paneLeafIds);
-}
-
 function subtreeLeafIds(node: TreeNode): string[] {
   return [
-    ...node.htabs.flatMap((h) => paneLeafIds(h.layout)),
+    ...ownLeafIds(node),
     ...node.children.flatMap(subtreeLeafIds),
   ];
-}
-
-/** Just this page's own panes — NOT its children's, unlike subtreeLeafIds. The
- *  active list names the page an agent is actually running in, so a parent
- *  mustn't be listed for work happening in a page nested under it. */
-function ownLeafIds(node: TreeNode): string[] {
-  return node.htabs.flatMap((h) => paneLeafIds(h.layout));
 }
 
 interface ActiveEntry {
@@ -59,7 +46,7 @@ interface ActiveEntry {
 /** Highest-priority status first, tree order within a status — so a page that
  *  needs looking at (error, then still-running) sits at the top, and the list
  *  doesn't reshuffle for pages whose status didn't change. */
-const ACTIVITY_RANK: Record<AgentActivityStatus, number> = { error: 3, working: 2, done: 1 };
+const ACTIVITY_RANK: Record<ActivityIndicator, number> = { error: 3, working: 2, done: 1, read: 1 };
 
 function collectActiveEntries(nodes: TreeNode[], trail: string[] = [], out: ActiveEntry[] = []) {
   for (const node of nodes) {
@@ -72,28 +59,9 @@ function collectActiveEntries(nodes: TreeNode[], trail: string[] = [], out: Acti
 }
 
 function entryRank(entry: ActiveEntry): number {
-  return ACTIVITY_STATUSES.reduce(
+  return ACTIVITY_INDICATORS.reduce(
     (best, status) => (entry.activity[status] ? Math.max(best, ACTIVITY_RANK[status]) : best),
     0,
-  );
-}
-
-/** The activity dots + counts shared by a tree row and an active-list row. */
-function ActivityCounts({ activity }: { activity: ReturnType<typeof agentActivitySummary> }) {
-  return (
-    <>
-      {ACTIVITY_STATUSES.map((status: AgentActivityStatus) => {
-        const count = activity[status];
-        if (!count) return null;
-        const label = `${agentActivityTitle({ status, updatedAt: 0 })} (${count})`;
-        return (
-          <span key={status} className="tree-count activity-count" title={label} aria-label={label}>
-            <span className={`agent-dot ${status}`} />
-            {count}
-          </span>
-        );
-      })}
-    </>
   );
 }
 
@@ -107,9 +75,6 @@ function ActiveItem({ entry }: { entry: ActiveEntry }) {
   const { node, trail, activity } = entry;
   const activeId = useStore(activePageId);
   const setActiveNode = useStore((s) => s.setActiveNode);
-  const viewedLeafIds = node.htabs
-    .filter((tab) => tab.id === node.activeHTab)
-    .flatMap((tab) => paneLeafIds(tab.layout));
 
   return (
     <div
@@ -117,7 +82,6 @@ function ActiveItem({ entry }: { entry: ActiveEntry }) {
       title={[...trail, node.title].join(" / ")}
       onClick={() => {
         setActiveNode(node.id);
-        acknowledgeAgentActivities(viewedLeafIds);
       }}
     >
       <span className="tree-twisty leaf">
@@ -176,9 +140,6 @@ function TreeItem({
 
   const hasChildren = node.children.length > 0;
   const leafIds = ownLeafIds(node);
-  const viewedLeafIds = node.htabs
-    .filter((tab) => tab.id === node.activeHTab)
-    .flatMap((tab) => paneLeafIds(tab.layout));
   const activity = agentActivitySummary(leafIds);
 
   return (
@@ -200,7 +161,6 @@ function TreeItem({
             return;
           }
           setActiveNode(node.id);
-          acknowledgeAgentActivities(viewedLeafIds);
         }}
         onPointerDown={(e) => {
           if (!editing) onNodePointerDown(node.id, e);

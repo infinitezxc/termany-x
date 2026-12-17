@@ -993,7 +993,7 @@ const http = createServer((req, res) => {
         activityTracker.register(
           id,
           body?.agent ? String(body.agent) : undefined,
-          "working",
+          body.restoring === true ? "restore" : "working",
         );
         json(200, { ok: true, ...activityPayload() });
       })
@@ -1062,7 +1062,7 @@ const http = createServer((req, res) => {
         } else if (status === "error") {
           activityTracker.reportBlocked(id, taskEpoch);
         } else {
-          activityTracker.reportIdle(id, taskEpoch, body.agentActive);
+          activityTracker.reportIdle(id, taskEpoch, body.agentActive, body.sawBusy === true);
         }
         json(200, { ok: true, accepted, ...activityPayload() });
       })

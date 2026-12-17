@@ -252,7 +252,8 @@ export default {
 
   "activity.genericAgent": "AI 助手",
   "activity.error": "{agent} 需要你处理",
-  "activity.done": "{agent} 已经完成",
+  "activity.done": "{agent} 已完成，未读",
+  "activity.read": "{agent} 已完成，已读",
   "activity.working": "{agent} 正在处理",
   "markdown.copy": "复制代码",
   "markdown.run": "在新终端运行",

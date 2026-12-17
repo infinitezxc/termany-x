@@ -269,7 +269,7 @@ test("busy evidence is exposed to the caller while it vetoes arming", () => {
   const watcher = new AgentIdleWatcher();
   watcher.update(
     { visible: "✻ Simmering… (1s · ↑ 1 tokens)\n❯ ", cursorLine: "", isAlternate: false },
-    0,
+    0, 7,
   );
   const busy = watcher.pending;
   assert.equal(watcher.busyVisible, true);
@@ -282,7 +282,10 @@ test("busy evidence is exposed to the caller while it vetoes arming", () => {
   const settled = watcher.pending;
   assert.equal(watcher.busyVisible, false);
   assert.equal(settled?.status, "done");
+  assert.equal(watcher.sawBusy(7), true);
+  assert.equal(watcher.sawBusy(8), false);
 
   watcher.reset(false);
+  assert.equal(watcher.sawBusy(7), false);
   assert.equal(watcher.busyVisible, false);
 });

@@ -1,3 +1,4 @@
+import { ActivityCounts } from "./ActivityCounts";
 import { toggleWorkspaceSwitcher } from "../workspaceSwitcherEvents";
 import { textInputProps } from "../textInputProps";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -6,15 +7,14 @@ import { isTauri } from "../env";
 import { useI18n } from "../i18n";
 import { useImeGuard } from "../imeGuard";
 import { withShortcut } from "../keybindings";
-import { useStore, activeNode, type Pane } from "../state/store";
+import { useStore, activeNode } from "../state/store";
 import { titleBarBackground, useTitleBarGesture } from "../titleBar";
 import {
-  acknowledgeAgentActivities,
   agentActivitySummary,
   agentActivitySnapshot,
-  agentActivityTitle,
+  ownLeafIds,
+  paneLeafIds,
   subscribeAgentActivity,
-  type AgentActivityStatus,
 } from "../terminal/manager";
 import { ChevronIcon, CloseIcon, PanelIcon, PanelRightIcon, PlusIcon } from "./icons";
 
@@ -23,12 +23,6 @@ import { ChevronIcon, CloseIcon, PanelIcon, PanelRightIcon, PlusIcon } from "./i
  * before the first tab: collapse the sidebar, then step prev/next workspace.
  * Tabs are double-click-to-rename.
  */
-function leafIds(pane: Pane): string[] {
-  return pane.kind === "leaf" ? [pane.id] : pane.children.flatMap(leafIds);
-}
-
-const ACTIVITY_STATUSES = ["working", "done", "error"] as const;
-
 export function HTabBar() {
   const { t } = useI18n();
   const ime = useImeGuard();
@@ -60,7 +54,7 @@ export function HTabBar() {
       ?.querySelector(`[data-htab-id="${CSS.escape(node?.activeHTab ?? "")}"]`)
       ?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [node?.activeHTab, node?.htabs.length]);
-  const nodeLeafIds = node?.htabs.flatMap((h) => leafIds(h.layout)) ?? [];
+  const nodeLeafIds = node ? ownLeafIds(node) : [];
   useSyncExternalStore(
     subscribeAgentActivity,
     () => agentActivitySnapshot(nodeLeafIds),
@@ -180,7 +174,7 @@ export function HTabBar() {
       <div className="htab-strip" ref={stripRef} {...titleBarBackground}>
       {node?.htabs.map((h) => (
         (() => {
-          const ids = leafIds(h.layout);
+          const ids = paneLeafIds(h.layout);
           const activity = agentActivitySummary(ids);
           return (
             <div
@@ -194,30 +188,11 @@ export function HTabBar() {
                   return;
                 }
                 setActiveHTab(h.id);
-                acknowledgeAgentActivities(ids);
               }}
               onDoubleClick={() => setEditing(h.id)}
               onPointerDown={(e) => startTabDrag(h.id, e)}
             >
-              {ACTIVITY_STATUSES.map((status: AgentActivityStatus) => {
-                const count = activity[status];
-                if (!count) return null;
-                const label = `${agentActivityTitle({
-                  status,
-                  updatedAt: 0,
-                })} (${count})`;
-                return (
-                  <span
-                    key={status}
-                    className="tree-count activity-count"
-                    title={label}
-                    aria-label={label}
-                  >
-                    <span className={`agent-dot ${status}`} />
-                    {count}
-                  </span>
-                );
-              })}
+              <ActivityCounts activity={activity} />
               {editing === h.id ? (
                 <input
                   {...textInputProps}

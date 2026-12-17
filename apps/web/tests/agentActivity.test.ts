@@ -21,7 +21,7 @@ test("activity state is generation-safe and synchronized from the server", () =>
   assert.doesNotMatch(manager, /WORKING_ACTIVITY_STALE_MS/);
 });
 
-test("page and tab indicators expose separate counts for all three states", () => {
+test("page and tab indicators expose separate counts for read and unread completions", () => {
   const manager = source("../src/terminal/manager.ts");
   const sidebar = source("../src/components/TreeSidebar.tsx");
   const tabs = source("../src/components/HTabBar.tsx");
@@ -29,25 +29,32 @@ test("page and tab indicators expose separate counts for all three states", () =
   assert.match(manager, /export function agentActivitySummary/);
   assert.match(manager, /export function acknowledgeAgentActivities/);
   assert.match(manager, /export function hasActiveAgentSession/);
-  assert.match(
-    manager,
-    /acknowledgeAgentActivities[\s\S]*agentActiveSessions\.has\(id\)[\s\S]*return \[\]/,
-  );
-  assert.match(sidebar, /\["working", "done", "error"\]/);
+  assert.match(manager, /\["working", "done", "read", "error"\]/);
+  for (const view of [sidebar, tabs]) {
+    assert.match(view, /<ActivityCounts activity=\{activity\}/);
+    assert.doesNotMatch(view, /acknowledgeAgentActivities/);
+  }
   assert.match(sidebar, /hasActiveAgentSession\(leafIds\)/);
   assert.match(sidebar, /const leafIds = ownLeafIds\(node\)/);
   assert.match(sidebar, /agentActivitySummary\(leafIds\)/);
-  assert.match(sidebar, /acknowledgeAgentActivities\(viewedLeafIds\)/);
-  assert.match(tabs, /\["working", "done", "error"\]/);
   assert.match(tabs, /agentActivitySummary\(ids\)/);
-  assert.match(tabs, /acknowledgeAgentActivities\(ids\)/);
+});
+
+test("page navigation clears every tab once without clearing nested pages", () => {
+  const app = source("../src/App.tsx");
+  const manager = source("../src/terminal/manager.ts");
+  assert.match(app, /const pageId = useStore\(activePageId\)/);
+  assert.match(app, /acknowledgeAgentActivities\(ownLeafIds\(page\)\);\s*\}, \[pageId\]\)/);
+  assert.match(manager, /export function ownLeafIds/);
+  assert.match(manager, /pane\.children\.flatMap\(paneLeafIds\)/);
 });
 
 test("individual pane headers retain their own traffic light", () => {
   const panes = source("../src/components/SplitView.tsx");
 
-  assert.match(panes, /aggregateAgentActivity\(\[leaf\.id\]\)/);
-  assert.match(panes, /className=\{`agent-dot \$\{activity\.status\}`\}/);
+  assert.match(panes, /paneAgentActivity\(leaf\.id\)/);
+  assert.match(panes, /className=\{`agent-dot \$\{indicator\}`\}/);
+  assert.match(panes, /!document\.hidden && document\.hasFocus/);
   assert.match(panes, /acknowledgeAgentActivities\(\[leaf\.id\]\)/);
 });
 

@@ -17,7 +17,8 @@ import {
 } from "../state/store";
 import {
   acknowledgeAgentActivities,
-  aggregateAgentActivity,
+  paneAgentActivity,
+  activityIndicator,
   agentActivitySnapshot,
   agentActivityTitle,
   paneHasShell,
@@ -333,12 +334,28 @@ function PaneHeader({
   const [editing, setEditing] = useState(false);
   const ime = useImeGuard();
   const renameWidth = `${Math.max(8, leaf.title.length + 1)}ch`;
-  useSyncExternalStore(
+  const snapshot = useSyncExternalStore(
     subscribeAgentActivity,
     () => agentActivitySnapshot([leaf.id]),
     () => "",
   );
-  const activity = aggregateAgentActivity([leaf.id]);
+  const activity = paneAgentActivity(leaf.id);
+  const indicator = activity && activityIndicator(activity);
+  const label = indicator ? agentActivityTitle({ status: indicator, agent: activity?.agent }) : undefined;
+  const focused = useStore((s) => activeHtab(s)?.focused === leaf.id);
+  useEffect(() => {
+    if (!focused || indicator !== "done") return;
+    const markRead = () => {
+      if (!document.hidden && document.hasFocus()) acknowledgeAgentActivities([leaf.id]);
+    };
+    markRead();
+    window.addEventListener("focus", markRead);
+    document.addEventListener("visibilitychange", markRead);
+    return () => {
+      window.removeEventListener("focus", markRead);
+      document.removeEventListener("visibilitychange", markRead);
+    };
+  }, [focused, leaf.id, indicator, snapshot]);
 
   // Double-clicking the header zooms the pane, same as the maximize button —
   // but not while renaming, and not when the dblclick lands on the title
@@ -355,11 +372,11 @@ function PaneHeader({
       onPointerDown={editing ? undefined : onPointerDown}
       onDoubleClick={onHeaderDoubleClick}
     >
-      {activity && (
+      {indicator && (
         <span
-          className={`agent-dot ${activity.status}`}
-          title={agentActivityTitle(activity)}
-          aria-label={agentActivityTitle(activity)}
+          className={`agent-dot ${indicator}`}
+          title={label}
+          aria-label={label}
         />
       )}
       <span className="pane-head-name">
@@ -462,10 +479,6 @@ function PaneSlot({
   const dropEdge = dropTarget?.id === leaf.id ? dropTarget.edge : null;
   const isTerminal = (leaf.view ?? "terminal") === "terminal";
 
-  useEffect(() => {
-    if (focused) acknowledgeAgentActivities([leaf.id]);
-  }, [focused, leaf.id]);
-
   const focusPane = () => {
     // Update the one canonical state first; the ring and every later focus
     // reconciliation now point at the same pane. The direct terminal focus is
@@ -473,7 +486,6 @@ function PaneSlot({
     // control temporarily owned DOM focus).
     setFocusedPane(leaf.id);
     if (isTerminal) reconcileTerminalFocus(leaf.id);
-    acknowledgeAgentActivities([leaf.id]);
   };
 
   return (

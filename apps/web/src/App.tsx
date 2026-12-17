@@ -18,10 +18,12 @@ import { isTauri } from "./env";
 import { EditorView } from "@codemirror/view";
 import { undo } from "@codemirror/commands";
 import { ACTIONS, matchChord } from "./keybindings";
-import { activeHtab, activeNode, findLeaf, focusedHostSession, leafIds, useStore } from "./state/store";
+import { activeHtab, activeNode, activePageId, findLeaf, focusedHostSession, leafIds, useStore } from "./state/store";
 import { openNewWindow } from "./state/windows";
 import {
+  acknowledgeAgentActivities,
   adjustTerminalFontSize,
+  ownLeafIds,
   clearSession,
   queueCommandWhenShellReady,
   repeatFind,
@@ -92,6 +94,14 @@ function isTextEditingTarget(target: EventTarget | null): boolean {
 
 export function App() {
   const htab = useStore(activeHtab);
+  const pageId = useStore(activePageId);
+  // A page visit clears existing notifications once. Later completions in
+  // unfocused panes still notify until the next visit or individual focus.
+  useEffect(() => {
+    const page = activeNode(useStore.getState());
+    if (page && page.id === pageId) acknowledgeAgentActivities(ownLeafIds(page));
+  }, [pageId]);
+
   const collapsed = useStore((s) => s.sidebarCollapsed);
   const railCollapsed = useStore((s) => s.railCollapsed);
   const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);

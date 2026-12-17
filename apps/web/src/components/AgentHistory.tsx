@@ -404,7 +404,9 @@ export function AgentHistory({ paneId: historyPaneId, autoFocus = false, onOpene
           agentSession: launch.conversationId ? { agent: agentId, sessionId: launch.conversationId } : undefined,
         },
       });
-      queueCommandWhenShellReady(paneId, cwd ? `cd ${shellQuote(cwd)} && ${launch.command}` : launch.command);
+      queueCommandWhenShellReady(paneId, {
+        resume: cwd ? `cd ${shellQuote(cwd)} && ${launch.command}` : launch.command,
+      });
     }
     onOpened?.();
   });
