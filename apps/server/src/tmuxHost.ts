@@ -20,10 +20,10 @@ export async function localTmuxEnvironment() {
   return env;
 }
 
-export async function tmuxSh(host: TmuxHost, script: string, args: string[] = [], options: { timeoutMs?: number } = {}): Promise<Buffer> {
+export async function tmuxSh(host: TmuxHost, script: string, args: string[] = [], options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<Buffer> {
   if (host !== null) return remoteSh(host, script, args, options);
   const { stdout } = await exec("/bin/sh", ["-c", script, "termany", ...args], {
-    env: await localTmuxEnvironment(), timeout: options.timeoutMs ?? 15_000,
+    env: await localTmuxEnvironment(), signal: options.signal, timeout: options.timeoutMs ?? 15_000,
     maxBuffer: 16 * 1024 * 1024, encoding: "buffer",
   });
   return stdout;

@@ -583,6 +583,7 @@ export default {
 
   "history.placeholder": "Search {agent} sessions…",
   "history.loading": "Loading sessions…",
+  "history.retry": "Retry",
   "history.error": "Could not load session history.",
   "history.unsupported": "Session history isn't supported for {agent} yet.",
   "history.noMatch": "No sessions match \"{query}\".",

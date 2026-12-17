@@ -504,9 +504,9 @@ function restoreTmuxScrollback(sessionId: string, session: PtySession, tmuxSessi
  * when tmux cannot say (the session just ended), so callers fall back to the
  * live cwd.
  */
-async function tmuxPaneDir(sessionId: string, remote: { args: string[] }): Promise<string | undefined> {
+async function tmuxPaneDir(sessionId: string, remote: { args: string[] }, signal?: AbortSignal): Promise<string | undefined> {
   const tmux = ptySessions.get(sessionId)?.tmuxSession;
-  return tmux ? tmuxSessionCwd(remote.args, tmux).catch(() => undefined) : undefined;
+  return tmux ? tmuxSessionCwd(remote.args, tmux, { signal }).catch(() => undefined) : undefined;
 }
 
 function remoteFsFor(sessionId: string | null): { args: string[]; target: string } | null {
@@ -932,6 +932,11 @@ const http = createServer((req, res) => {
     const msg = err instanceof Error ? err.message : String(err);
     console.error("[termany] request failed:", msg);
     json(500, { error: msg });
+  };
+  const requestSignal = (timeoutMs: number) => {
+    const gone = new AbortController();
+    res.once("close", () => gone.abort());
+    return AbortSignal.any([gone.signal, AbortSignal.timeout(timeoutMs)]);
   };
   const reqUrl = new URL(req.url ?? "/", "http://localhost");
 
@@ -1804,24 +1809,26 @@ const http = createServer((req, res) => {
     (async () => {
       const agent = reqUrl.searchParams.get("agent") ?? "claude";
       const roots = reqUrl.searchParams.getAll("root").filter(Boolean);
-      const cursor = Number(reqUrl.searchParams.get("cursor") ?? 0);
+      const cursor = reqUrl.searchParams.get("cursor") ?? "0";
       const limit = Number(reqUrl.searchParams.get("limit") ?? DEFAULT_SESSION_PAGE_SIZE);
       // An SSH pane's history is the one on its host, where its agents run.
       const remote = remoteFsFor(reqUrl.searchParams.get("session"));
+      const signal = remote ? requestSignal(15_000) : undefined;
       json(
         200,
         remote
           ? await listRemoteAgentSessions(
-              (script, args) => remoteSh(remote.args, script, args),
+              (script, args, options) => remoteSh(remote.args, script, args, { signal, ...options }),
               remote.target,
               agent,
               roots,
               cursor,
               limit,
+              { progressive: reqUrl.searchParams.get("progressive") === "1", signal },
             )
-          : await listAgentSessions(agent, roots, cursor, limit),
+          : await listAgentSessions(agent, roots, Number(cursor), limit),
       );
-    })().catch(fail);
+    })().catch((err) => { if (!res.destroyed) fail(err); });
     return;
   }
 
@@ -1929,7 +1936,9 @@ const http = createServer((req, res) => {
   // Every failure is a 400 with its message, which the picker shows.
   const tmuxRoutes: Record<string, (remote: ReturnType<typeof remoteFsFor>, body: any) => Promise<unknown>> = {
     "GET /api/tmux/available": async () => ({ available: await localTmuxAvailable() }),
-    "GET /api/tmux": async (remote) => ({ sessions: !remote && !await localTmuxAvailable() ? [] : await listTmuxWithConversations(remote?.args ?? null, remote?.target ?? "local") }),
+    "GET /api/tmux": async (remote) => ({ sessions: !remote && !await localTmuxAvailable() ? [] : await listTmuxWithConversations(
+      remote?.args ?? null, remote?.target ?? "local", remote ? requestSignal(15_000) : undefined,
+    ) }),
     "POST /api/tmux/create": async (remote, body) => {
       // Without an explicit directory, start where the pane currently is.
       const cwd = body.cwd || (remote
@@ -2054,8 +2063,9 @@ const http = createServer((req, res) => {
   // full overview below computes per-worktree diff badges, far too slow for this.
   if (req.method === "GET" && reqUrl.pathname === "/api/git/worktrees") {
     (async () => {
-      json(200, await withSessionGit(reqUrl.searchParams.get("session") ?? "", worktreeOverview));
-    })().catch(fail);
+      const signal = reqUrl.searchParams.has("history") ? requestSignal(5_000) : undefined;
+      json(200, await withSessionGit(reqUrl.searchParams.get("session") ?? "", worktreeOverview, signal));
+    })().catch((err) => { if (!res.destroyed) fail(err); });
     return;
   }
 
@@ -2348,12 +2358,12 @@ async function dirIfValid(dir: string | undefined): Promise<string | undefined> 
  * SSH pane — in the remote shell's cwd (its tmux session's, when attached to
  * one) with every git call sent over ssh.
  */
-async function withSessionGit<T>(sessionId: string, fn: (cwd: string) => Promise<T>): Promise<T> {
+async function withSessionGit<T>(sessionId: string, fn: (cwd: string) => Promise<T>, signal?: AbortSignal): Promise<T> {
   const remote = remoteFsFor(sessionId);
   if (!remote) return fn(await sessionCwd(sessionId));
-  const cwd = (await tmuxPaneDir(sessionId, remote))
-    ?? await remoteSessionCwd(remote.args, remoteDirForConnection(remote.target) ?? "");
-  return withGitHost(remoteGitHost(remote.args), () => fn(cwd));
+  const cwd = (await tmuxPaneDir(sessionId, remote, signal))
+    ?? await remoteSessionCwd(remote.args, remoteDirForConnection(remote.target) ?? "", { signal });
+  return withGitHost(remoteGitHost(remote.args, signal), () => fn(cwd));
 }
 
 async function sessionCwd(sessionId: string): Promise<string> {
@@ -2433,8 +2443,8 @@ async function resolveRemoteSpawnDir(
       const remote = remoteFsFor(source);
       if (!remote) continue;
       const dir = session.tmuxSession
-        ? await tmuxSessionCwd(remote.args, session.tmuxSession, left)
-        : await remoteSessionCwd(remote.args, remoteDirForConnection(sshTarget) ?? "", left);
+        ? await tmuxSessionCwd(remote.args, session.tmuxSession, { timeoutMs: left })
+        : await remoteSessionCwd(remote.args, remoteDirForConnection(sshTarget) ?? "", { timeoutMs: left });
       if (dir) return dir;
     } catch {
       /* not connected, timed out or failed: try the next source */

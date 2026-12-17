@@ -118,8 +118,8 @@ function legacyAgent(name: string): SessionAgent | undefined {
  * running wins over the ID recorded at launch, which goes stale when the user
  * resumes or clears inside the agent.
  */
-export async function listTmux(args: TmuxHost): Promise<TmuxSession[]> {
-  const sessions = parseTmuxSessions((await tmuxSh(args, LIST_SCRIPT, [LIST_FORMAT])).toString());
+export async function listTmux(args: TmuxHost, signal?: AbortSignal): Promise<TmuxSession[]> {
+  const sessions = parseTmuxSessions((await tmuxSh(args, LIST_SCRIPT, [LIST_FORMAT], { signal })).toString());
   for (const session of sessions) {
     const agent = session.agent ?? legacyAgent(session.name);
     if (agent) session.agent = agent;
@@ -127,7 +127,7 @@ export async function listTmux(args: TmuxHost): Promise<TmuxSession[]> {
   const probed = sessions.filter(s => s.agent && Number.isSafeInteger(s.panePid) && s.panePid! > 1);
   if (!probed.length) return sessions;
   const identities = parseIdentityOutput(
-    (await tmuxSh(args, TMUX_IDENTITY_SCRIPT, probed.map(s => String(s.panePid)))).toString(),
+    (await tmuxSh(args, TMUX_IDENTITY_SCRIPT, probed.map(s => String(s.panePid)), { signal })).toString(),
   );
   for (const session of probed) {
     const actual = transcriptIdentity(identities.get(session.panePid!) ?? "", session.agent!);
@@ -142,14 +142,14 @@ export async function listTmux(args: TmuxHost): Promise<TmuxSession[]> {
  * this host's transcripts apart in the parse cache. A failed lookup only
  * costs the labels.
  */
-export async function listTmuxWithConversations(args: TmuxHost, hostKey: string): Promise<TmuxSession[]> {
-  const sessions = await listTmux(args);
+export async function listTmuxWithConversations(args: TmuxHost, hostKey: string, signal?: AbortSignal): Promise<TmuxSession[]> {
+  const sessions = await listTmux(args, signal);
   await Promise.all(SESSION_AGENTS.map(async (agent) => {
     const linked = sessions.filter((s) => s.agent === agent && s.conversationId);
     if (!linked.length) return;
     const found = await remoteAgentSessionsById(
-      (script, scriptArgs) => tmuxSh(args, script, scriptArgs), hostKey, agent,
-      linked.map((s) => s.conversationId!),
+      (script, scriptArgs, options) => tmuxSh(args, script, scriptArgs, { signal, ...options }), hostKey, agent,
+      linked.map((s) => s.conversationId!), signal,
     ).catch(() => new Map());
     for (const s of linked) {
       const conversation = found.get(s.conversationId!.toLowerCase());
@@ -227,8 +227,8 @@ export async function tmuxSessionAgent(args: TmuxHost, name: string): Promise<Se
   return SESSION_AGENTS.includes(label as SessionAgent) ? label as SessionAgent : legacyAgent(name);
 }
 
-export async function tmuxSessionCwd(args: TmuxHost, name: string, timeoutMs?: number): Promise<string> {
-  const output = await tmuxSh(args, CHECK + 'tmux display-message -p -t "$1" "#{pane_current_path}"', [paneTarget(name)], { timeoutMs });
+export async function tmuxSessionCwd(args: TmuxHost, name: string, options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<string> {
+  const output = await tmuxSh(args, CHECK + 'tmux display-message -p -t "$1" "#{pane_current_path}"', [paneTarget(name)], options);
   const cwd = output.toString().trimEnd();
   if (!cwd.startsWith("/")) throw new Error("Cannot resolve the tmux session directory");
   return cwd;

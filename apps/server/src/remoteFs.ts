@@ -209,6 +209,7 @@ function stderrMessage(stderr: string, code: number | null): string {
 }
 
 export interface RemoteShOptions {
+  signal?: AbortSignal;
   input?: string;
   maxBytes?: number;
   timeoutMs?: number;
@@ -244,14 +245,19 @@ function run(
   // slot: the queued request leaves the queue when it runs out. The default
   // gives each command its full time once it runs.
   const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
-  const signal = options.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs);
+  const timeout = options.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs);
+  const signal = timeout && options.signal ? AbortSignal.any([timeout, options.signal]) : timeout ?? options.signal;
   // A burst of parallel calls (a git overview across worktrees) queues for
   // the connection's channels rather than having its opens refused.
   const queued = acquireChannel(sshArgs, { signal }).catch((error) => {
-    // The only signal here is the caller's budget, so an abort is a timeout.
-    throw signal?.aborted ? timeoutError() : error;
+    options.signal?.throwIfAborted();
+    throw timeout?.aborted ? timeoutError() : error;
   });
   return queued.then((slot) => {
+    if (options.signal?.aborted) {
+      slot.release();
+      throw options.signal.reason;
+    }
     // Both deadlines get what is left once the slot is ours: the host enforces
     // the same timeout, so a killed client frees its session (and channel).
     const timeoutMs = deadline === undefined ? SSH_TIMEOUT_MS : Math.max(0, deadline - Date.now());
@@ -268,6 +274,8 @@ function runNow(
 ): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const child = spawn("ssh", [...sshArgs, command], { stdio: ["pipe", "pipe", "pipe"] });
+    const abort = () => { child.kill(); };
+    options.signal?.addEventListener("abort", abort, { once: true });
     const chunks: Buffer[] = [];
     let bytes = 0;
     let stderr = "";
@@ -303,9 +311,11 @@ function runNow(
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      options.signal?.removeEventListener("abort", abort);
       // A killed client's session lingers until the host's own deadline fires.
-      slot.release(timedOut ? REMOTE_DEADLINE_GRACE_MS : 0);
-      if (outputError) reject(outputError);
+      slot.release(timedOut || options.signal?.aborted ? REMOTE_DEADLINE_GRACE_MS : 0);
+      if (options.signal?.aborted) reject(options.signal.reason);
+      else if (outputError) reject(outputError);
       else if (timedOut) reject(timeoutError());
       else if (code === 0) resolve(Buffer.concat(chunks));
       else reject(new Error(stderrMessage(stderr, code)));
@@ -331,8 +341,8 @@ export async function remoteListSession(sshArgs: string[], fallback: string): Pr
 }
 
 /** The interactive shell's live cwd, else `fallback`, else $HOME. */
-export async function remoteSessionCwd(sshArgs: string[], fallback: string, timeoutMs?: number): Promise<string> {
-  const out = (await remoteSh(sshArgs, `${CD_SESSION} pwd`, [fallback], { timeoutMs })).toString("utf8").trim();
+export async function remoteSessionCwd(sshArgs: string[], fallback: string, options: Pick<RemoteShOptions, "timeoutMs" | "signal"> = {}): Promise<string> {
+  const out = (await remoteSh(sshArgs, `${CD_SESSION} pwd`, [fallback], options)).toString("utf8").trim();
   if (!out.startsWith("/")) throw new Error("unexpected directory from remote host");
   return out;
 }
@@ -469,12 +479,12 @@ const GIT_SCRIPT = 'cd -- "$1" || exit 3; shift; exec git -c core.quotepath=fals
 const gitHosts = new Map<string, GitHost>();
 
 /** git.ts's view of a repo on the SSH host (see withGitHost). */
-export function remoteGitHost(sshArgs: string[]): GitHost {
+export function remoteGitHost(sshArgs: string[], signal?: AbortSignal): GitHost {
   const key = JSON.stringify(sshArgs);
-  const cached = gitHosts.get(key);
+  const cached = !signal && gitHosts.get(key);
   if (cached) return cached;
   const value: GitHost = {
-    git: async (args, cwd) => (await remoteSh(sshArgs, GIT_SCRIPT, [cwd, ...args])).toString("utf8"),
+    git: async (args, cwd) => (await remoteSh(sshArgs, GIT_SCRIPT, [cwd, ...args], { signal })).toString("utf8"),
     readHead: (abs, max) =>
       remoteRead(sshArgs, abs, max).then(
         ({ size, content }) => ({ buf: content, size }),
@@ -482,6 +492,7 @@ export function remoteGitHost(sshArgs: string[]): GitHost {
       ),
     path: path.posix,
   };
+  if (signal) return value; // Never retain a request-specific cancellation signal.
   gitHosts.set(key, value);
   if (gitHosts.size > 32) gitHosts.delete(gitHosts.keys().next().value!);
   return value;

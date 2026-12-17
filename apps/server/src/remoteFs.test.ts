@@ -606,3 +606,118 @@ test(
     }
   }),
 );
+
+test("progressive history bounds cold reads and reuses the host index for sparse projects", async () => {
+  const id = "11111111-1111-1111-1111-111111111111";
+  const paths = Array.from({ length: 2000 }, (_, i) =>
+    `rollout-${String(i).padStart(4, "0")}-${i === 0 ? id : i}.jsonl`);
+  let listings = 0, titles = 0, heads = 0;
+  const exec = async (script: string, args: string[]) => {
+    if (script.includes("find .")) {
+      listings++;
+      return Buffer.from("/sim/\n" + paths.map((file) => `250000/123/./${file}`).join("\n"));
+    }
+    if (script.includes("session_index.jsonl")) {
+      titles++;
+      return Buffer.from("");
+    }
+    if (script.includes('for d;')) return Buffer.from("1\n");
+    heads += args.length - 4;
+    return Buffer.from(args.slice(4).map((file) => {
+      const n = Number(/rollout-(\d+)/.exec(file)![1]);
+      const cwd = n < 5 || n === 1999 ? "/repo" : "/elsewhere";
+      return "\x1e" + file + "\n" +
+        JSON.stringify({ type: "session_meta", payload: { id: n ? String(n) : id, cwd } }) + "\n" +
+        JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "hello" } }) + "\n";
+    }).join(""));
+  };
+  const read = (cursor: number | string, root = "/repo") =>
+    listRemoteAgentSessions(exec, "progressive", "codex", [root], cursor, 30, { progressive: true });
+  let page = await read(0);
+  assert.equal(page.sessions?.length, 5);
+  assert.ok(page.nextCursor);
+  assert.equal(heads, 30);
+  const linked = await remoteAgentSessionsById(exec, "progressive", "codex", [id]);
+  assert.equal(linked.get(id)?.cwd, "/repo");
+  const ids = page.sessions!.map((s) => s.sessionId);
+  while (page.nextCursor) {
+    const before: number = heads;
+    const cursor = page.nextCursor;
+    page = await read(cursor);
+    assert.notEqual(page.nextCursor, cursor);
+    assert.ok(heads - before <= 120);
+    ids.push(...page.sessions!.map((s) => s.sessionId));
+  }
+  assert.deepEqual(ids, [id, "1", "2", "3", "4", "1999"]);
+  assert.deepEqual((await read(0)).sessions?.map((s) => s.sessionId), ids);
+  const first = await read(0, "/elsewhere");
+  assert.equal((await read(first.nextCursor!, "/elsewhere")).sessions?.[0].sessionId, "35");
+  assert.deepEqual({ listings, titles, heads }, { listings: 1, titles: 1, heads: 2000 });
+  const dense = await listRemoteAgentSessions(exec, "another-host", "codex", ["/"], 0, 30, { progressive: true });
+  assert.equal(dense.sessions?.length, 30);
+  assert.deepEqual({ listings, titles, heads }, { listings: 2, titles: 2, heads: 2030 });
+
+  // A fresh listing after eviction can lose both the cursor file and older entries.
+  paths.splice(28, 2);
+  const resumed = await listRemoteAgentSessions(exec, "fresh-list", "codex", ["/"], dense.nextCursor!, 30, { progressive: true });
+  assert.equal(resumed.sessions?.[0].sessionId, "30");
+});
+
+test("aborting a history request removes queued SSH commands", async () => {
+  const conn = ["history-cancellation"];
+  const held: ChannelSlot[] = [];
+  try {
+    for (let i = 0; i < 8; i++) held.push(await acquireChannel(conn));
+    const controller = new AbortController();
+    const queued = remoteSh(conn, "true", [], { signal: controller.signal, timeoutMs: 1000 });
+    controller.abort();
+    await assert.rejects(queued, { name: "AbortError" });
+    held.pop()!.release();
+    (await acquireChannel(conn)).release();
+  } finally {
+    held.forEach((slot) => slot.release());
+  }
+});
+
+test("aborting a running history command stops its SSH client", withFakeSsh(async (root) => {
+  // Stand in for a client blocked waiting for a remote response.
+  writeFileSync(path.join(root, "bin", "ssh"), "#!/bin/sh\necho ready\nexec sleep 5\n");
+  const controller = new AbortController();
+  const command = remoteSh(["history-running"], "true", [], {
+    signal: controller.signal,
+    onStdout: () => controller.abort(),
+    timeoutMs: 1500,
+  });
+  await assert.rejects(command, { name: "AbortError" });
+}));
+
+test("shared history scans stop only when the last reader cancels", async () => {
+  let calls = 0;
+  let finish!: (data: Buffer) => void;
+  let scan!: AbortSignal;
+  const exec = async (_script: string, _args: string[], options?: { signal?: AbortSignal }) => {
+    calls++;
+    scan = options!.signal!;
+    return new Promise<Buffer>((resolve, reject) => {
+      finish = resolve;
+      scan.addEventListener("abort", () => reject(scan.reason));
+    });
+  };
+  const read = (signal: AbortSignal, host = "shared") =>
+    listRemoteAgentSessions(exec, host, "codex", [], 0, 30, { progressive: true, signal });
+  const one = new AbortController();
+  const two = new AbortController();
+  const first = read(one.signal);
+  const second = read(two.signal);
+  one.abort();
+  assert.equal(scan.aborted, false);
+  await assert.rejects(first, { name: "AbortError" });
+  finish(Buffer.from("/sim/\n"));
+  assert.deepEqual((await second).sessions, []);
+  assert.equal(calls, 1);
+
+  const last = read(two.signal, "sole-reader");
+  two.abort();
+  await assert.rejects(last, { name: "AbortError" });
+  assert.equal(scan.aborted, true);
+});

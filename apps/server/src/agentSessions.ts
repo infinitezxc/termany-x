@@ -79,7 +79,7 @@ const PREVIEW_CHARS = 160;
 // Opening history should never promote a cheap head read into a multi-GB usage
 // scan, while a completed usage parse can still satisfy the history browser.
 const fullCache = new Map<string, { mtimeMs: number; size: number; parsed: ParsedFile }>();
-const sessionCache = new Map<string, { mtimeMs: number; size: number; session: AgentSession }>();
+const sessionCache = new Map<string, { mtimeMs: number; size: number; session: AgentSession | null }>();
 const fullInflight = new Map<string, Promise<ParsedFile | null>>();
 const sessionInflight = new Map<string, Promise<AgentSession | null>>();
 
@@ -808,7 +808,7 @@ const REMOTE_HEAD_OUTPUT_BYTES = 32 * 1024;
 const REMOTE_HEADS_OUTPUT_BUDGET = 8 * 1024 * 1024;
 const REMOTE_HEADS_ARGS_BUDGET = 64 * 1024;
 /** Heads read per batch while filling a scoped page. */
-const REMOTE_SCOPED_BATCH = 500;
+const REMOTE_SCOPED_BATCH = 120;
 
 const REMOTE_SOURCES: Record<
   string,
@@ -979,7 +979,85 @@ async function listRemoteFiles(exec: RemoteExec, agent: string, includeSubagents
     if (size === 0 || !accepted) continue;
     files.push({ abs, size, mtimeMs: Number(match[2]) * 1000 });
   }
-  return files.sort((a, b) => b.mtimeMs - a.mtimeMs || a.abs.localeCompare(b.abs));
+  return files.sort(compareHistoryFiles);
+}
+
+function compareHistoryFiles(a: RemoteFile, b: Pick<RemoteFile, "mtimeMs" | "abs">) {
+  return b.mtimeMs - a.mtimeMs || a.abs.localeCompare(b.abs);
+}
+
+// The picker and tmux labels can share one SSH command. Each reader owns
+// its subscription; only the last cancellation can stop the command.
+function metadataCache<T>() {
+  const cache = new Map<string, {
+    value: Promise<T>; until: number; controller: AbortController; readers: number;
+  }>();
+  return {
+    async get(key: string, signal: AbortSignal | undefined, load: (signal: AbortSignal) => Promise<T>) {
+      signal?.throwIfAborted();
+      let entry = cache.get(key);
+      if (!entry || entry.until <= Date.now()) {
+        const controller = new AbortController();
+        const value = load(controller.signal);
+        entry = { value, controller, until: Infinity, readers: 0 };
+        cache.set(key, entry);
+        if (cache.size > 32) cache.delete(cache.keys().next().value!);
+        const created = entry;
+        void value.then(
+          () => { created.until = Date.now() + 10_000; },
+          () => { if (cache.get(key) === created) cache.delete(key); },
+        );
+      }
+      const shared = entry;
+      shared.readers++;
+      const cancelled = Promise.withResolvers<never>();
+      const onAbort = () => cancelled.reject(signal?.reason);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        return await Promise.race([shared.value, cancelled.promise]);
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+        if (--shared.readers === 0 && shared.until === Infinity) {
+          if (cache.get(key) === shared) cache.delete(key);
+          shared.controller.abort();
+        }
+      }
+    },
+    invalidate(key: string) { cache.delete(key); },
+  };
+}
+const historyFiles = metadataCache<RemoteFile[]>();
+const historyTitles = metadataCache<Map<string, string>>();
+
+// Usage and deletion always enumerate fresh files. Only interactive remote
+// reads use the short-lived listing and title index.
+function historyReader(exec: RemoteExec, host: string, agent: string, cached: boolean, signal?: AbortSignal) {
+  const shared = (signal: AbortSignal): RemoteExec => (script, args) => exec(script, args, { signal });
+  return {
+    files: () => cached
+      ? historyFiles.get(`${host}\0${agent}`, signal, (s) => listRemoteFiles(shared(s), agent))
+      : listRemoteFiles(exec, agent),
+    titles: () => cached
+      ? historyTitles.get(host, signal, (s) => remoteCodexTitles(shared(s)))
+      : remoteCodexTitles(exec),
+  };
+}
+
+// A refreshed listing can gain or lose files before the cursor. Resume after
+// the last sort key even when that file was deleted. Older clients use offsets.
+function historyStart(files: RemoteFile[], cursor: number | string): number {
+  const offset = Number(cursor);
+  if (Number.isSafeInteger(offset) && offset >= 0) return Math.min(offset, files.length);
+  const match = /^(\d+):(.+)$/.exec(String(cursor));
+  if (!match) return 0;
+  const anchor = { mtimeMs: Number(match[1]), abs: match[2] };
+  let low = 0, high = files.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (compareHistoryFiles(files[mid], anchor) <= 0) low = mid + 1;
+    else high = mid;
+  }
+  return low;
 }
 
 /** Bound both estimated bytes and shell argument length. Oversized files travel alone. */
@@ -1016,6 +1094,11 @@ async function remoteHeads(exec: RemoteExec, keep: string[], files: RemoteFile[]
   return heads;
 }
 
+function cachedRemoteHead(hostKey: string, file: RemoteFile) {
+  const entry = sessionCache.get(`${hostKey}\0${file.abs}`);
+  return entry && entry.mtimeMs === file.mtimeMs && entry.size === file.size ? entry : undefined;
+}
+
 /**
  * Each file's parsed session (null when it is not one), from the head cache
  * where the file is unchanged, else from one round trip per batch of heads.
@@ -1028,18 +1111,15 @@ async function remoteSessions(
   files: RemoteFile[],
 ): Promise<Map<string, AgentSession | null>> {
   const cacheKey = (abs: string) => `${hostKey}\0${abs}`;
-  const missing = files.filter((f) => {
-    const hit = sessionCache.get(cacheKey(f.abs));
-    return !(hit && hit.mtimeMs === f.mtimeMs && hit.size === f.size);
-  });
+  const missing = files.filter((file) => !cachedRemoteHead(hostKey, file));
   const heads = missing.length ? await remoteHeads(exec, source.keep, missing, source.titleKeep) : new Map<string, string[]>();
   const result = new Map<string, AgentSession | null>();
   for (const file of files) {
-    let session = sessionCache.get(cacheKey(file.abs))?.session ?? null;
+    let session = cachedRemoteHead(hostKey, file)?.session ?? null;
     const lines = heads.get(file.abs);
     if (lines) {
       session = await source.parse(lines, file.abs, file.mtimeMs);
-      if (session) sessionCache.set(cacheKey(file.abs), { mtimeMs: file.mtimeMs, size: file.size, session });
+      if (session || lines.some(Boolean)) sessionCache.set(cacheKey(file.abs), { mtimeMs: file.mtimeMs, size: file.size, session });
     }
     result.set(file.abs, session);
   }
@@ -1055,24 +1135,35 @@ export async function listRemoteAgentSessions(
   hostKey: string,
   agent: string,
   roots: string[] = [],
-  cursor = 0,
+  cursor: number | string = 0,
   requestedLimit = DEFAULT_SESSION_PAGE_SIZE,
+  { progressive = false, signal }: { progressive?: boolean; signal?: AbortSignal } = {},
 ): Promise<AgentSessionPage> {
   const source = REMOTE_SOURCES[agent];
   if (!source) return { sessions: null, nextCursor: null };
-  const files = await listRemoteFiles(exec, agent);
-  const start = Number.isSafeInteger(cursor) && cursor >= 0 ? Math.min(cursor, files.length) : 0;
+  const reader = historyReader(exec, hostKey, agent, progressive, signal);
+  const files = await reader.files();
+  const start = historyStart(files, cursor);
   const safeLimit = Number.isFinite(requestedLimit) ? Math.floor(requestedLimit) : DEFAULT_SESSION_PAGE_SIZE;
   const limit = Math.max(1, Math.min(MAX_SESSION_PAGE_SIZE, safeLimit));
-  // Every batch is a round trip; a scoped list skips most files, so it reads
-  // more heads per trip to fill a page (shrunk heads are a few KB each;
-  // remoteHeads still splits a batch that would exceed its budgets).
-  const batchSize = roots.length ? REMOTE_SCOPED_BATCH : limit;
+  // Charge only uncached heads. Warm pages can scan the whole in-memory
+  // index, while a cold first response never waits for hundreds of files.
+  let budget = progressive ? (start === 0 ? DEFAULT_SESSION_PAGE_SIZE : REMOTE_SCOPED_BATCH) : Infinity;
   const sessions: AgentSession[] = [];
   const ids = new Set<string>();
   let index = start;
   while (index < files.length && sessions.length < limit) {
-    const batch = files.slice(index, index + batchSize);
+    let end = index;
+    const batchSize = roots.length && index > 0 ? REMOTE_SCOPED_BATCH : limit;
+    while (end < files.length && end - index < batchSize) {
+      if (!cachedRemoteHead(hostKey, files[end])) {
+        if (!budget) break;
+        budget--;
+      }
+      end++;
+    }
+    if (end === index) break;
+    const batch = files.slice(index, end);
     const parsed = await remoteSessions(exec, hostKey, source, batch);
     for (const file of batch) {
       index++;
@@ -1085,12 +1176,16 @@ export async function listRemoteAgentSessions(
     }
   }
   const dirs = [...new Set(sessions.flatMap((s) => (s.cwd ? [s.cwd] : [])))];
-  const flags = dirs.length ? (await exec(REMOTE_DIRS_SCRIPT, dirs)).toString("utf8").split("\n") : [];
+  const [flags, titles] = await Promise.all([
+    dirs.length ? exec(REMOTE_DIRS_SCRIPT, dirs).then((out) => out.toString("utf8").split("\n")) : [],
+    agent === "codex" && sessions.length ? reader.titles() : null,
+  ]);
   const exists = new Map(dirs.map((d, i) => [d, flags[i] === "1"]));
   const checked = sessions.map((s) => (!s.cwd || exists.get(s.cwd) ? s : { ...s, cwdMissing: true as const }));
+  const last = files[index - 1];
   return {
-    sessions: agent === "codex" ? withCodexTitles(checked, await remoteCodexTitles(exec)) : checked,
-    nextCursor: index < files.length ? String(index) : null,
+    sessions: titles ? withCodexTitles(checked, titles) : checked,
+    nextCursor: index >= files.length ? null : progressive ? `${last.mtimeMs}:${last.abs}` : String(index),
   };
 }
 
@@ -1107,13 +1202,15 @@ export async function remoteAgentSessionsById(
   hostKey: string,
   agent: string,
   ids: string[],
+  signal?: AbortSignal,
 ): Promise<Map<string, AgentSession>> {
   const result = new Map<string, AgentSession>();
   const source = REMOTE_SOURCES[agent];
   const wanted = new Set(ids.map((id) => id.toLowerCase()));
   if (!source || !wanted.size) return result;
   const idOf = (abs: string) => TRANSCRIPT_ID.exec(abs)?.[1].toLowerCase() ?? "";
-  const files = (await listRemoteFiles(exec, agent)).filter((f) => wanted.has(idOf(f.abs)));
+  const reader = historyReader(exec, hostKey, agent, hostKey !== "local", signal);
+  const files = (await reader.files()).filter((f) => wanted.has(idOf(f.abs)));
   const parsed = await remoteSessions(exec, hostKey, source, files);
   // Files are newest first; the first session found for an ID wins.
   for (const file of files) {
@@ -1121,7 +1218,7 @@ export async function remoteAgentSessionsById(
     if (session && !result.has(idOf(file.abs))) result.set(idOf(file.abs), session);
   }
   if (agent === "codex" && result.size) {
-    const titles = await remoteCodexTitles(exec);
+    const titles = await reader.titles();
     for (const [id, session] of result) result.set(id, withCodexTitles([session], titles)[0]);
   }
   return result;
@@ -1173,6 +1270,7 @@ export async function deleteRemoteAgentSession(exec: RemoteExec, hostKey: string
   const targets = deletable(agent, sessionId, await listRemoteFiles(exec, agent));
   for (const { abs, dir } of targets) {
     await exec(REMOTE_DELETE_SCRIPT, [abs, dir ?? ""]);
+    historyFiles.invalidate(`${hostKey}\0${agent}`);
     sessionCache.delete(`${hostKey}\0${abs}`);
   }
 }

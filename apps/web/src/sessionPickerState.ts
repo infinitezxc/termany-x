@@ -38,15 +38,14 @@ export function useRemoteSessions(session: string | undefined) {
   useEffect(() => {
     if (!session) return;
     // A result that arrives after the picker moved on is ignored.
-    let live = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     setLoading(true);
     setError("");
-    listRemoteSessions(session)
-      .then((items) => live && setSessions(items), (e) => live && setError(errorText(e)))
-      .finally(() => live && setLoading(false));
-    return () => {
-      live = false;
-    };
+    listRemoteSessions(session, signal)
+      .then((items) => !signal.aborted && setSessions(items), (e) => !signal.aborted && setError(errorText(e)))
+      .finally(() => !signal.aborted && setLoading(false));
+    return () => controller.abort();
   }, [session]);
   const reload = useCallback(async () => {
     if (!session) return;

@@ -580,6 +580,7 @@ export default {
 
   "history.placeholder": "搜索 {agent} 会话…",
   "history.loading": "正在加载会话…",
+  "history.retry": "重试",
   "history.error": "无法加载会话历史。",
   "history.unsupported": "{agent} 暂不支持会话历史。",
   "history.noMatch": "没有匹配“{query}”的会话。",

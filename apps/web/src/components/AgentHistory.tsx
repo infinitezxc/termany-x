@@ -17,6 +17,7 @@ import {
 } from "../terminal/manager";
 import { openSessionPane, pageTitleOf, sessionPanes, showPane } from "../sessionNavigation";
 import type { SessionOpenMode } from "../sessionOpenPolicy";
+import { historyRequest, useAgentHistory, type AgentSession } from "../useAgentHistory";
 import { useRemoteSessions, useSessionAction } from "../sessionPickerState";
 import { agentLaunch, localTmuxAvailable, matchingTmux, resumeOnHost, sessionAgentLabel, type SessionAgent } from "../tmuxClient";
 import { loadSessionAgentOrder, moveSessionAgent, saveSessionAgentOrder } from "../sessionAgentOrder";
@@ -27,20 +28,6 @@ import { RemoteSessions } from "./RemoteSessions";
 import "./SessionPicker.css";
 
 type Translate = ReturnType<typeof useI18n>["t"];
-
-interface AgentSession {
-  sessionId: string;
-  cwd: string | null;
-  /** The first prompt; shown under the title when the agent named the conversation. */
-  preview: string;
-  title?: string;
-  mtimeMs: number;
-  totalTokens: number | null;
-  contextTokens: number | null;
-  gitBranch: string | null;
-  /** The session's cwd no longer exists (a deleted worktree, usually). */
-  cwdMissing?: true;
-}
 
 /**
  * What the list is scoped to when it opens: the repo containing the focused
@@ -65,14 +52,6 @@ interface Group {
   path: string | null;
   sessions: AgentSession[];
 }
-
-interface SessionPageState {
-  sessions: AgentSession[] | null | undefined;
-  nextCursor: string | null;
-  loadingMore: boolean;
-}
-
-const SESSION_PAGE_SIZE = 30;
 
 const ACTIVE_WINDOW_MS = 2 * 60_000;
 
@@ -123,10 +102,6 @@ export function AgentHistory({ paneId: historyPaneId, autoFocus = false, onOpene
     .filter((agent): agent is AgentConfig => agent !== undefined);
   const [selectedAgentId, setAgentId] = useState<string>(() => agentOrder[0]);
   const agentId = agents.find((agent) => agent.id === selectedAgentId)?.id ?? agents[0]?.id ?? "codex";
-  // list key ("agent" or "agent|scoped") → paged sessions; null = unsupported.
-  const [byKey, setByKey] = useState<Record<string, SessionPageState>>({});
-  const [error, setError] = useState(false);
-  const [stale, setStale] = useState(false);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
   // The session whose delete button was clicked once; a second click deletes.
@@ -174,13 +149,13 @@ export function AgentHistory({ paneId: historyPaneId, autoFocus = false, onOpene
 
   // Resolve the scope once: repo worktrees first, plain directory as fallback.
   useEffect(() => {
-    let cancelled = false;
+    const request = historyRequest(ssh ? 5_000 : undefined);
     (async () => {
       const get = (url: string) =>
-        fetch(apiPath(url)).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        fetch(apiPath(url), { signal: request.signal }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
       const session = encodeURIComponent(gitSession ?? "");
-      const ov = await get(`/api/git/worktrees?session=${session}`);
-      if (cancelled) return;
+      const ov = await get(`/api/git/worktrees?session=${session}${ssh ? "&history=1" : ""}`);
+      if (request.cancelled) return;
       if (ov?.repo) {
         const worktrees: ScopeInfo["worktrees"] = ov.worktrees?.length
           ? ov.worktrees
@@ -197,7 +172,7 @@ export function AgentHistory({ paneId: historyPaneId, autoFocus = false, onOpene
       // The directory fallback reads this machine's shells; a remote pane
       // outside a repo just lists everything on its host.
       const dir = ssh ? null : await get(`/api/agent/acp/cwd?cwdFrom=${session}`);
-      if (cancelled) return;
+      if (request.cancelled) return;
       // A pane sitting in the home dir has no meaningful "here" to scope to.
       if (dir?.cwd && dir.cwd !== dir.home) {
         setScopeInfo({ kind: "dir", roots: [dir.cwd], currentRoot: dir.cwd, mainRoot: dir.cwd, worktrees: [] });
@@ -206,90 +181,11 @@ export function AgentHistory({ paneId: historyPaneId, autoFocus = false, onOpene
         setScope("all");
       }
     })();
-    return () => {
-      cancelled = true;
-    };
+    return request.cancel;
   }, [gitSession, ssh]);
 
-  const listKey = scope === "scoped" && scopeInfo ? `${agentId}|scoped` : agentId;
-  const page = byKey[listKey];
-  const sessions = page?.sessions;
-
-  useEffect(() => {
-    // The scoped fetch needs the roots; wait for scope resolution first.
-    if (scope === "scoped" && scopeInfo === undefined) return;
-    if (listKey in byKey) return;
-    let cancelled = false;
-    setError(false);
-    const params = new URLSearchParams({ agent: agentId, limit: String(SESSION_PAGE_SIZE) });
-    if (ssh) params.set("session", ssh.session);
-    if (scope === "scoped" && scopeInfo) for (const r of scopeInfo.roots) params.append("root", r);
-    fetch(apiPath(`/api/agent-sessions?${params}`))
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
-      .then((data) => {
-        if (!cancelled) {
-          setByKey((m) => ({
-            ...m,
-            [listKey]: {
-              sessions: Array.isArray(data.sessions) ? data.sessions : null,
-              nextCursor: typeof data.nextCursor === "string" ? data.nextCursor : null,
-              loadingMore: false,
-            },
-          }));
-        }
-      })
-      .catch((e: Error) => {
-        if (cancelled) return;
-        // See AgentUsage: a 404 here means an older server survived the upgrade.
-        setStale(e.message === "404");
-        setError(true);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [agentId, listKey, byKey, scope, scopeInfo, ssh]);
-
-  const loadMore = () => {
-    const current = byKey[listKey];
-    if (!current?.nextCursor || current.loadingMore || !Array.isArray(current.sessions)) return;
-    const cursor = current.nextCursor;
-    setByKey((m) => ({ ...m, [listKey]: { ...current, loadingMore: true } }));
-    const params = new URLSearchParams({
-      agent: agentId,
-      limit: String(SESSION_PAGE_SIZE),
-      cursor,
-    });
-    if (ssh) params.set("session", ssh.session);
-    if (scope === "scoped" && scopeInfo) for (const root of scopeInfo.roots) params.append("root", root);
-    fetch(apiPath(`/api/agent-sessions?${params}`))
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
-      .then((data) => {
-        setByKey((m) => {
-          const latest = m[listKey];
-          if (!latest || !Array.isArray(latest.sessions)) return m;
-          const seen = new Set(latest.sessions.map((session) => session.sessionId));
-          const additions = Array.isArray(data.sessions)
-            ? data.sessions.filter((session: AgentSession) => !seen.has(session.sessionId))
-            : [];
-          return {
-            ...m,
-            [listKey]: {
-              sessions: [...latest.sessions, ...additions],
-              nextCursor: typeof data.nextCursor === "string" ? data.nextCursor : null,
-              loadingMore: false,
-            },
-          };
-        });
-      })
-      .catch((e: Error) => {
-        setStale(e.message === "404");
-        setError(true);
-        setByKey((m) => {
-          const latest = m[listKey];
-          return latest ? { ...m, [listKey]: { ...latest, loadingMore: false } } : m;
-        });
-      });
-  };
+  const roots = scope === "all" ? null : scopeInfo?.roots;
+  const { sessions, error, hasMore, loading, loadMore, removeSession } = useAgentHistory(agentId, ssh?.session, roots);
 
   // Server order is already newest-first; filtering preserves it. In repo
   // scope the flat order regroups by worktree — current one first, the rest
@@ -331,7 +227,8 @@ export function AgentHistory({ paneId: historyPaneId, autoFocus = false, onOpene
     return { rows: groups.flatMap((g) => g.sessions), groups };
   }, [sessions, query, scope, scopeInfo, t, remote.sessions, agentId]);
 
-  useEffect(() => setSelected(0), [rows]);
+  useEffect(() => setSelected(0), [agentId, scope, query]);
+  useEffect(() => setSelected((i) => Math.max(0, Math.min(i, rows.length - 1))), [rows.length]);
 
   useEffect(() => {
     listRef.current
@@ -420,13 +317,7 @@ export function AgentHistory({ paneId: historyPaneId, autoFocus = false, onOpene
       body: JSON.stringify({ agent: agentId, sessionId: s.sessionId, session: ssh?.session }),
     });
     if (!response.ok) throw new Error((await response.json().catch(() => null))?.error || String(response.status));
-    // Every loaded page of this agent's history, scoped or not, drops the row.
-    setByKey((pages) => Object.fromEntries(Object.entries(pages).map(([key, page]) => [
-      key,
-      key.split("|")[0] === agentId && page.sessions
-        ? { ...page, sessions: page.sessions.filter((item) => item.sessionId !== s.sessionId) }
-        : page,
-    ])));
+    removeSession(s.sessionId);
   });
 
   const switchAgent = (id: string) => {
@@ -607,7 +498,7 @@ export function AgentHistory({ paneId: historyPaneId, autoFocus = false, onOpene
                 setScope((v) => (v === "all" ? "scoped" : "all"));
               } else if (e.key === "ArrowDown") {
                 e.preventDefault();
-                setSelected((i) => Math.min(i + 1, rows.length - 1));
+                setSelected((i) => Math.max(0, Math.min(i + 1, rows.length - 1)));
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
                 setSelected((i) => Math.max(i - 1, 0));
@@ -666,13 +557,13 @@ export function AgentHistory({ paneId: historyPaneId, autoFocus = false, onOpene
 
         <div className="search-results" ref={listRef}>
           {error && (
-            <div className="search-empty">{t(stale ? "server.stale" : "history.error")}</div>
+            <div className="search-empty">{t(error)}</div>
           )}
           {!error && sessions === undefined && <div className="search-empty">{t("history.loading")}</div>}
           {!error && sessions === null && (
             <div className="search-empty">{t("history.unsupported", { agent: agentName })}</div>
           )}
-          {!error && Array.isArray(sessions) && rows.length === 0 && (
+          {!error && Array.isArray(sessions) && (!hasMore || query.trim().length > 0) && rows.length === 0 && (
             <div className="search-empty">
               <div>
                 {query.trim()
@@ -699,9 +590,9 @@ export function AgentHistory({ paneId: historyPaneId, autoFocus = false, onOpene
                 ));
               })()
             : rows.map((s, idx) => renderRow(s, idx, false))}
-          {!error && Array.isArray(sessions) && page?.nextCursor && (
-            <button className="history-load-more" disabled={page.loadingMore} onClick={loadMore}>
-              {t(page.loadingMore ? "history.loadingMore" : "history.loadMore")}
+          {(error || hasMore) && (
+            <button className="history-load-more" disabled={loading} onClick={loadMore}>
+              {t(error ? "history.retry" : loading ? "history.loadingMore" : "history.loadMore")}
             </button>
           )}
         </div>

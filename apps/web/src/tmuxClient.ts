@@ -106,8 +106,8 @@ export async function resumeOnHost(
   return { name, conversationId: launch.conversationId, created: true };
 }
 
-export async function listRemoteSessions(session: string): Promise<RemoteSession[]> {
-  return (await request(`/api/tmux?${new URLSearchParams({ session })}`)).sessions;
+export async function listRemoteSessions(session: string, signal?: AbortSignal): Promise<RemoteSession[]> {
+  return (await request(`/api/tmux?${new URLSearchParams({ session })}`, { signal })).sessions;
 }
 export async function createRemoteSession(session: string, launch: TmuxLaunch): Promise<string> {
   return (await post("/api/tmux/create", { ...launch, session })).name;
