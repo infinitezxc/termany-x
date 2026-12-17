@@ -613,7 +613,7 @@ function observeScreenForActivity(id: string): RenderedAgentTransition | null {
 function completeAgentActivityIfIdle(id: string) {
   const activity = agentActivities.get(id);
   const session = sessions.get(id);
-  if (!activity || !session) {
+  if (!activity || !session || session.restoring) {
     clearAgentIdleTimer(id);
     return;
   }
@@ -1637,6 +1637,7 @@ function getSession(id: string, cwdFrom?: string[], sshTarget?: string, paneId =
   const replay = (snapshot: TerminalSnapshot) => {
     const version = ++restoreVersion;
     session.restoring = true;
+    clearAgentIdleTimer(id);
     // Each connection starts with the server's complete screen. A replacement
     // snapshot supersedes queued output from the previous connection.
     pendingOutput.length = 0;
@@ -1656,7 +1657,10 @@ function getSession(id: string, cwdFrom?: string[], sshTarget?: string, paneId =
         if (session.lockedViewportY !== null) session.lockedViewportY = line;
       }
       fitSession(id);
-      for (const data of pendingOutput.splice(0)) writeSessionData(id, data);
+      // A quiet tmux pane may never write again after its snapshot. If
+      // newer bytes arrived, their write callbacks will check the live screen.
+      if (!pendingOutput.length) completeAgentActivityIfIdle(id);
+      else for (const data of pendingOutput.splice(0)) writeSessionData(id, data);
     });
   };
   // Make URLs open on Cmd+click. The custom provider also joins links hard-
