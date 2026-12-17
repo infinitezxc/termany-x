@@ -78,13 +78,18 @@ export class AgentIdleWatcher {
     return this.busyEpoch === taskEpoch;
   }
 
+  /** A replacement snapshot needs a fresh quiet window for the same task. */
+  cancelPending(): void {
+    this.armed = null;
+    this.armedSignature = null;
+  }
+
   /** A new task on the same session starts from a clean slate. */
   reset(isAlternate: boolean): void {
     this.busyEpoch = undefined;
     this.sawAlternate = isAlternate;
     this.sawInputPrompt = false;
-    this.armed = null;
-    this.armedSignature = null;
+    this.cancelPending();
     this.lastBusyVisible = false;
   }
 

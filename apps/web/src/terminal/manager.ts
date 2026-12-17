@@ -20,13 +20,10 @@ import { ACTIONS, loadKeybindings, matchChord } from "../keybindings";
 import {
   agentConfirmationPromptVisible,
   agentInputPromptVisible,
-  screenSignature,
   shellPromptVisible,
 } from "./agentActivityPrompt";
-import {
-  AgentIdleWatcher,
-  type AgentScreenTransition,
-} from "./agentIdleWatcher";
+import { AgentActivityController, type AgentActivity, type AgentActivityStatus } from "./agentActivityController";
+export type { AgentActivity, AgentActivityStatus } from "./agentActivityController";
 import { completionRead } from "./agentCompletion";
 import { readAgentScreen } from "./agentScreenView";
 import { WheelLineAccumulator } from "./wheelScroll";
@@ -67,6 +64,7 @@ import {
 const WS_URL = import.meta.env.VITE_PTY_URL ?? "ws://localhost:5174";
 
 export interface Session {
+  activity: AgentActivityController;
   el: HTMLDivElement;
   term: Terminal;
   pasteUndo: PasteUndo;
@@ -175,7 +173,7 @@ function finishSessionWrite(id: string) {
   const session = sessions.get(id);
   if (!session) return;
   flushShellReadyCommands(id);
-  completeAgentActivityIfIdle(id);
+  session.activity.observe();
   if (session.followOutput && Date.now() >= session.manualScrollUntil) {
     settleSessionAtBottom(id);
     return;
@@ -311,16 +309,6 @@ function setActiveSession(paneId: string, id: string) {
   notifyAgentActivity();
 }
 
-export type AgentActivityStatus = "working" | "done" | "error";
-
-export type AgentActivity = {
-  status: AgentActivityStatus;
-  read?: boolean;
-  agent?: string;
-  updatedAt: number;
-  taskEpoch: number;
-};
-
 const agentActivities = new Map<string, AgentActivity>();
 /** Runtime session ids whose terminal input still belongs to an agent TUI. */
 const agentActiveSessions = new Set<string>();
@@ -330,17 +318,6 @@ let agentActivitySource: EventSource | null = null;
 let agentActivityInstance = "";
 let agentActivityRevision = -1;
 const retiredAgentActivityInstances = new Set<string>();
-const agentIdleTimers = new Map<string, { timer: number; deadline: number }>();
-const agentIdleReports = new Map<string, number>();
-const agentResumeReports = new Map<string, number>();
-const agentIdleWatchers = new Map<string, AgentIdleWatcher>();
-const agentReportedInactiveEpochs = new Map<string, number>();
-/** Epochs this client's own quiet window settled — the only ones it may retract. */
-const agentRetractableEpochs = new Map<string, number>();
-const agentTaskStartScreens = new Map<
-  string,
-  { taskEpoch: number; signature: string }
->();
 const terminalInputSendChains = new Map<string, Promise<void>>();
 const commandSendChains = new Map<string, Promise<void>>();
 
@@ -362,12 +339,6 @@ function notifyAgentActivity() {
   for (const listener of agentActivityListeners) listener();
 }
 
-function clearAgentIdleTimer(id: string) {
-  const armed = agentIdleTimers.get(id);
-  if (armed) window.clearTimeout(armed.timer);
-  agentIdleTimers.delete(id);
-}
-
 function applyAgentActivityPayload(payload: any) {
   if (!payload?.activities || typeof payload.activities !== "object") return;
   let sameInstance = true;
@@ -385,6 +356,7 @@ function applyAgentActivityPayload(payload: any) {
     if (payload.instance !== agentActivityInstance) {
       if (retiredAgentActivityInstances.has(payload.instance)) return;
       if (agentActivityInstance) {
+        for (const session of sessions.values()) session.activity.reset();
         retiredAgentActivityInstances.add(agentActivityInstance);
         if (retiredAgentActivityInstances.size > 8) {
           retiredAgentActivityInstances.delete(
@@ -444,27 +416,17 @@ function applyAgentActivityPayload(payload: any) {
       const previous = agentActivities.get(id);
       return previous && activityKey(previous) === activityKey(activity);
     });
-  if (unchanged) {
-    for (const id of next.keys()) completeAgentActivityIfIdle(id);
-    return;
-  }
-
-  for (const [id, previous] of agentActivities) {
-    const current = next.get(id);
-    if (
-      !current ||
-      current.status !== "working" ||
-      current.taskEpoch !== previous.taskEpoch
-    ) {
-      clearAgentIdleTimer(id);
+  if (!unchanged) {
+    for (const id of agentActivities.keys()) {
+      if (!next.has(id)) sessions.get(id)?.activity.reset();
     }
+    agentActivities.clear();
+    for (const [id, activity] of next) agentActivities.set(id, activity);
+    agentActiveSessions.clear();
+    for (const id of nextActiveSessions) agentActiveSessions.add(id);
+    notifyAgentActivity();
   }
-  agentActivities.clear();
-  for (const [id, activity] of next) agentActivities.set(id, activity);
-  agentActiveSessions.clear();
-  for (const id of nextActiveSessions) agentActiveSessions.add(id);
-  notifyAgentActivity();
-  for (const id of next.keys()) completeAgentActivityIfIdle(id);
+  for (const id of next.keys()) sessions.get(id)?.activity.observe();
 }
 
 function ensureAgentActivitySync() {
@@ -569,265 +531,44 @@ function startLocalAgentActivity(
   agent?: AgentActivity["agent"],
 ) {
   const nextEpoch = (agentActivities.get(id)?.taskEpoch ?? 0) + 1;
-  const session = sessions.get(id);
-  clearAgentIdleTimer(id);
-  agentIdleReports.delete(id);
-  agentResumeReports.delete(id);
-  agentIdleWatcher(id).reset(
-    session?.term.buffer.active.type === "alternate",
-  );
-  agentReportedInactiveEpochs.delete(id);
-  agentRetractableEpochs.delete(id);
-  agentTaskStartScreens.set(id, {
-    taskEpoch: nextEpoch,
-    signature: sessionScreenSignature(id),
-  });
+  sessions.get(id)?.activity.submitted(nextEpoch);
   agentActiveSessions.add(id);
   setAgentActivity(id, "working", agent, nextEpoch);
 }
 
-type RenderedAgentTransition = AgentScreenTransition;
-
-function agentIdleWatcher(id: string): AgentIdleWatcher {
-  let watcher = agentIdleWatchers.get(id);
-  if (!watcher) {
-    watcher = new AgentIdleWatcher();
-    agentIdleWatchers.set(id, watcher);
-  }
-  return watcher;
-}
-
-/**
- * Feed the freshly rendered screen to this session's watcher. Judging live is
- * what lets a repaint restart the quiet window instead of banking silence the
- * agent never actually took.
- */
-function observeScreenForActivity(id: string): RenderedAgentTransition | null {
-  const session = sessions.get(id);
-  if (!session) return null;
-  const watcher = agentIdleWatcher(id);
-  watcher.update(readAgentScreen(session.term), Date.now(), agentActivities.get(id)?.taskEpoch);
-  return watcher.pending;
-}
-
-function completeAgentActivityIfIdle(id: string) {
-  const activity = agentActivities.get(id);
-  const session = sessions.get(id);
-  if (!activity || !session || session.restoring) {
-    clearAgentIdleTimer(id);
-    return;
-  }
-  const transition = observeScreenForActivity(id);
-  // A settled status contradicted by fresh busy evidence was settled too
-  // early: the agent stalled past the quiet window and is still working the
-  // exact same task. Only a completion this quiet window itself produced, on
-  // a screen the agent still owned, may be taken back that way — a done the
-  // pty proved (an agent that exited, an OSC report) is not the screen's to
-  // overturn, and a question waiting on a person is never demoted to work in
-  // progress. The detector reads the live screen even when the user scrolls
-  // into history, so historical spinner rows cannot influence the decision.
-  if (
-    activity.status === "done" &&
-    agentRetractableEpochs.get(id) === activity.taskEpoch &&
-    agentReportedInactiveEpochs.get(id) !== activity.taskEpoch &&
-    transition === null &&
-    agentIdleWatcher(id).busyVisible
-  ) {
-    clearAgentIdleTimer(id);
-    resumeAgentActivity(id, activity);
-    return;
-  }
-  // Red remains latched while the agent owns input, but a returned shell
-  // clears it just like green, including the first screen after reconnect.
-  if (
-    activity.status === "error" &&
-    (transition?.status !== "done" || transition.agentActive)
-  ) {
-    clearAgentIdleTimer(id);
-    return;
-  }
-  const start = agentTaskStartScreens.get(id);
-  // A task the agent has not answered on screen yet concludes nothing: the
-  // composer it was submitted from still looks exactly like an idle one.
-  if (
-    activity.status === "working" &&
-    start?.taskEpoch === activity.taskEpoch &&
-    start.signature === sessionScreenSignature(id)
-  ) {
-    clearAgentIdleTimer(id);
-    return;
-  }
-  // A task that already reads as finished may still stop to ask something —
-  // agents idle at their composer between steps, so the question lands after
-  // the green. Waiting on a person is not the same as being done, so a
-  // confirmation is allowed to repaint a finished task; nothing else is.
-  if (
-    activity.status === "done" &&
-    transition?.status !== "error" &&
-    (transition?.status !== "done" ||
-      transition.agentActive ||
-      agentReportedInactiveEpochs.get(id) === activity.taskEpoch)
-  ) {
-    clearAgentIdleTimer(id);
-    return;
-  }
-  if (!transition) {
-    clearAgentIdleTimer(id);
-    return;
-  }
-  if (agentIdleReports.get(id) === activity.taskEpoch) return;
-  // The watcher pushes its deadline out on every repaint, so re-arming only
-  // when the deadline actually moves keeps one timeout per quiet window.
-  const deadline = agentIdleWatcher(id).deadline;
-  if (deadline === null) {
-    clearAgentIdleTimer(id);
-    return;
-  }
-  const armed = agentIdleTimers.get(id);
-  if (armed?.deadline === deadline) return;
-  clearAgentIdleTimer(id);
-
-  const observedEpoch = activity.taskEpoch;
-  const observedStatus = transition.status;
-  agentIdleTimers.set(id, {
-    deadline,
-    timer: window.setTimeout(async () => {
-      agentIdleTimers.delete(id);
-      const latest = agentActivities.get(id);
-      const watcher = agentIdleWatcher(id);
-      const confirmed = watcher.pending;
-      if (
-        !latest ||
-        (latest.status === "error" &&
-          (confirmed?.status !== "done" || confirmed.agentActive)) ||
-        latest.taskEpoch !== observedEpoch ||
-        !confirmed ||
-        confirmed.status !== observedStatus ||
-        watcher.deadline !== deadline ||
-        (latest.status === "done" &&
-          confirmed.status !== "error" &&
-          (confirmed.status !== "done" || confirmed.agentActive))
-      ) {
-        return;
-      }
-      // Settled by this quiet window, on a screen the agent still owned: the
-      // one shape of completion live busy evidence is allowed to take back.
-      if (confirmed.status === "done" && confirmed.agentActive) {
-        agentRetractableEpochs.set(id, observedEpoch);
-      }
+function createActivityController(id: string, term: Terminal) {
+  return new AgentActivityController({
+    current: () => agentActivities.get(id),
+    screen: () => readAgentScreen(term),
+    optimisticWorking: (previous) => setAgentActivity(id, "working", previous.agent, previous.taskEpoch),
+    rollback(previous) {
+      agentActivities.set(id, previous);
+      notifyAgentActivity();
+    },
+    async report(report, signal) {
       if (isDemo) {
-        const presenceChanged = confirmed.agentActive
-          ? !agentActiveSessions.has(id)
-          : agentActiveSessions.delete(id);
-        if (confirmed.agentActive) agentActiveSessions.add(id);
-        if (latest.status === "working" || confirmed.status === "error") {
-          setAgentActivity(
-            id,
-            confirmed.status,
-            latest.agent,
-            observedEpoch,
-          );
-        } else if (presenceChanged) {
-          notifyAgentActivity();
+        const current = agentActivities.get(id);
+        if (current && report.status !== "working") {
+          const wasActive = agentActiveSessions.has(id);
+          if (report.agentActive) agentActiveSessions.add(id);
+          else agentActiveSessions.delete(id);
+          if (current.status === "working" || report.status === "error") {
+            setAgentActivity(id, report.status, current.agent, report.taskEpoch);
+          } else if (wasActive !== report.agentActive) notifyAgentActivity();
         }
-        return;
+        return {};
       }
-      agentIdleReports.set(id, observedEpoch);
-      try {
-        const response = await fetch(`${apiUrl()}/api/activity/report`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            id,
-            taskEpoch: observedEpoch,
-            status: confirmed.status,
-            agentActive: confirmed.agentActive,
-            sawBusy: watcher.sawBusy(observedEpoch),
-          }),
-        });
-        if (response.ok) {
-          if (confirmed.status === "done" && !confirmed.agentActive) {
-            agentReportedInactiveEpochs.set(id, observedEpoch);
-          }
-          applyAgentActivityPayload(await readJsonResponse(response));
-        }
-      } catch {
-        // A later terminal write or SSE event will try the observation again.
-      } finally {
-        if (agentIdleReports.get(id) === observedEpoch) {
-          agentIdleReports.delete(id);
-        }
-      }
-    }, Math.max(0, deadline - Date.now())),
-  });
-}
-
-/**
- * Pull a prematurely settled task back to working: the screen is repainting
- * busy evidence for the same epoch, so it never actually finished. This is
- * the user's manual recovery — pressing Enter to force yellow — made
- * automatic and side-effect free: same epoch rather than a new task, and no
- * bytes written to the pty, so the agent is never fed a stray newline.
- * Local first, so the dot recovers ahead of the server round-trip.
- */
-function resumeAgentActivity(id: string, activity: AgentActivity) {
-  if (agentResumeReports.get(id) === activity.taskEpoch) return;
-  agentResumeReports.set(id, activity.taskEpoch);
-  // One retraction per completion this quiet window settled: spending the mark
-  // here keeps a later authoritative done for the same epoch — an OSC report,
-  // an agent that exited — out of reach of a stale busy row, and keeps a
-  // refusal from re-firing on every rendered frame. Put back below when the
-  // report never reached the server.
-  agentRetractableEpochs.delete(id);
-  setAgentActivity(id, "working", activity.agent, activity.taskEpoch);
-  if (isDemo) {
-    agentResumeReports.delete(id);
-    return;
-  }
-  void (async () => {
-    let accepted = false;
-    let answered = false;
-    try {
       const response = await fetch(`${apiUrl()}/api/activity/report`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id,
-          taskEpoch: activity.taskEpoch,
-          status: "working",
-          agentActive: true,
-        }),
+        body: JSON.stringify({ id, ...report }),
+        signal,
       });
-      if (response.ok) {
-        const payload = await readJsonResponse(response);
-        // The server refuses a session whose pty the shell already took back,
-        // and says so: a refusal is an answer, not a lost report.
-        answered = true;
-        accepted = payload?.accepted !== false;
-        applyAgentActivityPayload(payload);
-      }
-    } catch {
-      // Put back below, so the next rendered write retries the retraction.
-    } finally {
-      const latest = agentActivities.get(id);
-      const sameTask = latest?.taskEpoch === activity.taskEpoch;
-      // A refused or unsent retraction has to give the optimistic yellow back,
-      // or the entry condition above stays false and the retry never comes.
-      if (!accepted && sameTask && latest?.status === "working") {
-        agentActivities.set(id, activity);
-        notifyAgentActivity();
-      }
-      // Only a report that never got an answer is worth asking again; a
-      // refusal stands, or the dot strobes against a server that keeps saying
-      // no on every frame.
-      if (!answered && sameTask) {
-        agentRetractableEpochs.set(id, activity.taskEpoch);
-      }
-      if (agentResumeReports.get(id) === activity.taskEpoch) {
-        agentResumeReports.delete(id);
-      }
-    }
-  })();
+      if (!response.ok) throw new Error(String(response.status));
+      return readJsonResponse(response);
+    },
+    apply: applyAgentActivityPayload,
+  });
 }
 
 function updateAgentActivityFromOutput(id: string, data: string) {
@@ -911,13 +652,7 @@ function writeTerminalInput(id: string, session: Session, data: string, isSubmit
       if (agent) {
         await registerRemoteAgentActivity(id, agent);
         const registered = agentActivities.get(id);
-        if (registered?.status === "working") {
-          clearAgentIdleTimer(id);
-          agentTaskStartScreens.set(id, {
-            taskEpoch: registered.taskEpoch,
-            signature: sessionScreenSignature(id),
-          });
-        }
+        if (registered?.status === "working") session.activity.submitted(registered.taskEpoch);
       }
       if (sessions.get(id) === session) session.backend.write(data);
     });
@@ -1637,7 +1372,7 @@ function getSession(id: string, cwdFrom?: string[], sshTarget?: string, paneId =
   const replay = (snapshot: TerminalSnapshot) => {
     const version = ++restoreVersion;
     session.restoring = true;
-    clearAgentIdleTimer(id);
+    session.activity.beginRestore();
     // Each connection starts with the server's complete screen. A replacement
     // snapshot supersedes queued output from the previous connection.
     pendingOutput.length = 0;
@@ -1657,10 +1392,8 @@ function getSession(id: string, cwdFrom?: string[], sshTarget?: string, paneId =
         if (session.lockedViewportY !== null) session.lockedViewportY = line;
       }
       fitSession(id);
-      // A quiet tmux pane may never write again after its snapshot. If
-      // newer bytes arrived, their write callbacks will check the live screen.
-      if (!pendingOutput.length) completeAgentActivityIfIdle(id);
-      else for (const data of pendingOutput.splice(0)) writeSessionData(id, data);
+      session.activity.endRestore(pendingOutput.length > 0);
+      for (const data of pendingOutput.splice(0)) writeSessionData(id, data);
     });
   };
   // Make URLs open on Cmd+click. The custom provider also joins links hard-
@@ -1714,6 +1447,7 @@ function getSession(id: string, cwdFrom?: string[], sshTarget?: string, paneId =
 
   const initialBackend = spawnBackend();
   const session: Session = {
+    activity: createActivityController(id, term),
     el,
     term,
     pasteUndo: new PasteUndo(),
@@ -2416,7 +2150,7 @@ async function performSendCommand(id: string, input: ShellCommand): Promise<void
     await registerRemoteAgentActivity(id, agent.id, typeof input !== "string");
     if (sessions.get(id) !== session) return;
   }
-  clearAgentIdleTimer(id);
+  session.activity.cancelTimer();
   session.backend.write(`${command}\r`);
 }
 
@@ -2538,35 +2272,22 @@ function sessionVisibleText(id: string): string {
   return readAgentScreen(session.term).visible;
 }
 
-/** The visible screen reduced to what only real work could have changed. */
-function sessionScreenSignature(id: string): string {
-  return screenSignature(sessionVisibleText(id), sessionCursorLine(id));
-}
-
 function sessionCursorLine(id: string): string {
   const session = sessions.get(id);
   if (!session) return "";
   return readAgentScreen(session.term).cursorLine;
 }
 
-/** Permanently destroy a session — only when the user closes the pane/tab. */
-export function disposeSession(id: string) {
+function releaseSession(id: string) {
   const s = sessions.get(id);
   if (s) {
     if (s.reconnectTimer !== null) window.clearTimeout(s.reconnectTimer);
+    s.activity.dispose();
     s.backend.dispose();
     s.term.dispose();
     s.el.remove();
     sessions.delete(id);
   }
-  notifyConnectionStatus();
-  clearAgentIdleTimer(id);
-  agentIdleReports.delete(id);
-  agentResumeReports.delete(id);
-  agentIdleWatchers.delete(id);
-  agentReportedInactiveEpochs.delete(id);
-  agentRetractableEpochs.delete(id);
-  agentTaskStartScreens.delete(id);
   terminalInputSendChains.delete(id);
   commandSendChains.delete(id);
   shellReadyCommands.delete(id);
@@ -2575,6 +2296,12 @@ export function disposeSession(id: string) {
   if (activityChanged || presenceChanged) notifyAgentActivity();
   agentSessionKinds.delete(id);
   forgetSessionUrls(id);
+}
+
+/** Permanently destroy a session — only when the user closes the pane/tab. */
+export function disposeSession(id: string) {
+  releaseSession(id);
+  notifyConnectionStatus();
   if (isDemo) return;
   // Drop its persisted restore data — a closed pane should not come back.
   fetch(`${apiUrl()}/api/forget`, {
@@ -2598,31 +2325,7 @@ export function disposePaneSessions(paneId: string) {
   sessionIdsByPane.delete(paneId);
   pendingCommands.delete(paneId);
   shellReadyCommands.delete(paneId);
-  for (const id of ids) {
-    const s = sessions.get(id);
-    if (s) {
-      if (s.reconnectTimer !== null) window.clearTimeout(s.reconnectTimer);
-      s.backend.dispose();
-      s.term.dispose();
-      s.el.remove();
-      sessions.delete(id);
-    }
-    shellReadyCommands.delete(id);
-    clearAgentIdleTimer(id);
-    agentIdleReports.delete(id);
-    agentResumeReports.delete(id);
-    agentIdleWatchers.delete(id);
-    agentReportedInactiveEpochs.delete(id);
-    agentRetractableEpochs.delete(id);
-    agentTaskStartScreens.delete(id);
-    terminalInputSendChains.delete(id);
-    commandSendChains.delete(id);
-    const activityChanged = agentActivities.delete(id);
-    const presenceChanged = agentActiveSessions.delete(id);
-    if (activityChanged || presenceChanged) notifyAgentActivity();
-    agentSessionKinds.delete(id);
-    forgetSessionUrls(id);
-  }
+  for (const id of ids) releaseSession(id);
   notifyConnectionStatus();
   if (isDemo || !ids.length) return Promise.resolve(true);
   return fetch(`${apiUrl()}/api/forget`, {

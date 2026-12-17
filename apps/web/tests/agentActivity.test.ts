@@ -13,11 +13,12 @@ function source(path: string): string {
 test("activity state is generation-safe and synchronized from the server", () => {
   const manager = source("../src/terminal/manager.ts");
 
-  assert.match(manager, /taskEpoch: number/);
+  const controller = source("../src/terminal/agentActivityController.ts");
+  assert.match(controller, /taskEpoch: number/);
   assert.match(manager, /\/api\/activity\/events/);
   assert.match(manager, /\/api\/activity\/register/);
   assert.match(manager, /\/api\/activity\/report/);
-  assert.match(manager, /taskEpoch: observedEpoch/);
+  assert.match(manager, /new AgentActivityController/);
   assert.doesNotMatch(manager, /WORKING_ACTIVITY_STALE_MS/);
 });
 

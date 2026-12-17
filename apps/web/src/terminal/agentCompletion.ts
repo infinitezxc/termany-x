@@ -1,4 +1,4 @@
-import type { AgentActivity } from "./manager";
+import type { AgentActivity } from "./agentActivityController";
 
 /** A snapshot can restore a finished pane, but only an observed turn can notify. */
 export function completionRead(
